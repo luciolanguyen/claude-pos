@@ -46,7 +46,9 @@ export function AppProvider({ children }) {
     setSettings(await api.settings());
   }, []);
 
+  /** Trả true nếu gọi API được (đã đăng nhập, hoặc tiệm tắt đăng nhập). */
   const loadAccess = useCallback(async () => {
+    let signedIn = false;
     try {
       const me = await api.me();
       /* Máy chủ cấp mã mới mỗi lần hỏi: thay vào để mã không bao giờ hết hạn
@@ -60,6 +62,7 @@ export function AppProvider({ children }) {
       const rest = { ...me };
       delete rest.token;
       setAccess(rest);
+      signedIn = !!me.user || !me.login_required;
       /* Máy còn nhớ người đăng nhập mà máy chủ không nhận mã (hết hạn, bị thu
          hồi, sửa tay): về màn đăng nhập, đừng để trơ ra trang "không có quyền" */
       if (me.login_required && !me.user && localStorage.getItem(LS_USER)) {
@@ -68,12 +71,15 @@ export function AppProvider({ children }) {
     } catch {
       setAccess({ can: [], permissions: {}, login_required: true });
     }
+    return signedIn;
   }, []);
 
   useEffect(() => {
     (async () => {
       try {
-        await Promise.all([loadSettings(), loadMeta(), loadAccess()]);
+        /* Chưa đăng nhập thì máy chủ chỉ trả tên tiệm — danh mục nền để lúc đăng nhập xong */
+        const [signedIn] = await Promise.all([loadAccess(), loadSettings()]);
+        if (signedIn) await loadMeta();
       } catch (e) {
         toast('Không kết nối được máy chủ: ' + e.message, 'bad', 8000);
       } finally {
@@ -83,12 +89,18 @@ export function AppProvider({ children }) {
   }, [loadSettings, loadMeta, loadAccess, toast]);
 
   const login = useCallback(async (u) => {
-    setUser(u);
+    // Ghi vào localStorage trước rồi mới hỏi quyền, vì lớp gọi API đọc mã
+    // đăng nhập từ đó để gửi kèm mỗi lời gọi.
     localStorage.setItem(LS_USER, JSON.stringify(u));
-    // Ghi vào localStorage trước rồi mới hỏi quyền, vì lớp gọi API đọc id
-    // người dùng từ đó để gửi kèm mỗi lời gọi.
-    await loadAccess();
-  }, [loadAccess]);
+    // Nạp đủ kho, bảng giá, quỹ rồi mới mở màn hình — mở trước thì màn hình bán
+    // hàng lấy kho mặc định rỗng.
+    try {
+      await Promise.all([loadAccess(), loadSettings(), loadMeta()]);
+    } catch (e) {
+      toast('Không tải được danh mục: ' + e.message, 'bad', 8000);
+    }
+    setUser(u);
+  }, [loadAccess, loadSettings, loadMeta, toast]);
 
   const logout = useCallback(() => {
     setUser(null);

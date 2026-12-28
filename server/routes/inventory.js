@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { all, get, run, tx, nextCode, moveStock, costOf , pageParams, categoryFilter } from '../db.js';
+import { all, get, run, tx, nextCode, moveStock, costOf , pageParams, categoryFilter, stockShortage } from '../db.js';
 
 const r = Router();
 
@@ -76,9 +76,13 @@ r.get('/stock-moves', (req, res) => {
 r.post('/stock/adjust', (req, res) => {
   const { product_id, warehouse_id, new_qty, note } = req.body;
   const wid = Number(warehouse_id) || get('SELECT id FROM warehouses WHERE is_default = 1')?.id;
-  const p = get('SELECT name, track_stock FROM products WHERE id = ?', [product_id]);
+  const p = get('SELECT name, track_stock FROM products WHERE id = ?', [Number(product_id) || 0]);
   if (!p) return res.status(404).json({ error: 'Không tìm thấy sản phẩm' });
   if (!p.track_stock) return res.status(400).json({ error: 'Sản phẩm này không quản lý tồn kho' });
+
+  if (new_qty === undefined || new_qty === null || new_qty === '' || !Number.isFinite(Number(new_qty))) {
+    return res.status(400).json({ error: 'Chưa nhập số tồn mới' });
+  }
 
   const cur = get('SELECT qty FROM stock WHERE product_id = ? AND warehouse_id = ?',
     [product_id, wid])?.qty ?? 0;
@@ -131,8 +135,9 @@ r.post('/stock-takes', (req, res) => {
   const result = tx(() => {
     const code = nextCode('stock_takes', 'KK');
     const info = run(`
-      INSERT INTO stock_takes(code, ts, warehouse_id, user_id, status, note)
-      VALUES(?, COALESCE(?, datetime('now','localtime')), ?, ?, 'draft', ?)`,
+      INSERT INTO stock_takes(code, ts, warehouse_id, user_id, status, note, move_mark)
+      VALUES(?, COALESCE(?, datetime('now','localtime')), ?, ?, 'draft', ?,
+             (SELECT COALESCE(MAX(id), 0) FROM stock_moves))`,
       [code, b.ts || null, wid, b.user_id || null, b.note || null]);
     const takeId = Number(info.lastInsertRowid);
     let diffValue = 0;
@@ -154,31 +159,41 @@ r.post('/stock-takes', (req, res) => {
   res.json(result);
 });
 
-/** Cân bằng kho theo phiếu kiểm kê. */
+/**
+ * Cân bằng kho theo phiếu kiểm kê.
+ *
+ * Cộng đúng phần CHÊNH LỆCH lúc đếm vào tồn hiện tại, không ép tồn về số đếm:
+ * đếm đủ 10, bán 3 rồi mới bấm cân bằng thì kho thật còn 7. Ép về 10 là mất dấu
+ * 3 món đã bán. Món đã được chỉnh tồn bằng tay sau khi đếm thì bỏ qua, kẻo
+ * sửa một chỗ sai hai lần.
+ */
 r.post('/stock-takes/:id/balance', (req, res) => {
   const st = get('SELECT * FROM stock_takes WHERE id = ?', [req.params.id]);
   if (!st) return res.status(404).json({ error: 'Không tìm thấy phiếu kiểm kê' });
   if (st.status === 'balanced') return res.status(400).json({ error: 'Phiếu này đã cân bằng kho rồi' });
 
+  const skipped = [];
   tx(() => {
-    const items = all('SELECT * FROM stock_take_items WHERE take_id = ?', [st.id]);
+    const items = all(`SELECT i.*, p.name FROM stock_take_items i JOIN products p ON p.id = i.product_id
+                       WHERE i.take_id = ?`, [st.id]);
     for (const it of items) {
-      // Tính lại chênh lệch tại thời điểm cân bằng (tồn có thể đã đổi)
-      const sys = get('SELECT qty FROM stock WHERE product_id = ? AND warehouse_id = ?',
-        [it.product_id, st.warehouse_id])?.qty ?? 0;
-      const diff = it.actual_qty - sys;
-      if (diff === 0) continue;
+      const diff = it.diff_qty;
+      if (Math.abs(diff) < 1e-6) continue;
+      if (get(`SELECT 1 AS x FROM stock_moves WHERE product_id = ? AND warehouse_id = ?
+               AND ref_type IN ('adjust', 'requisition') AND id > ? LIMIT 1`,
+      [it.product_id, st.warehouse_id, st.move_mark ?? 0]) && st.move_mark !== null) {
+        skipped.push(it.name);
+        continue;
+      }
       moveStock({
         productId: it.product_id, warehouseId: st.warehouse_id, qtyChange: diff,
         unitCost: it.unit_cost, refType: 'adjust', refId: st.id, refCode: st.code,
         note: `Cân bằng kiểm kê ${st.code}`,
       });
-      run('UPDATE stock_take_items SET system_qty = ?, diff_qty = ? WHERE id = ?',
-        [sys, diff, it.id]);
     }
     run("UPDATE stock_takes SET status = 'balanced' WHERE id = ?", [st.id]);
   });
-  res.json({ ok: true });
+  res.json({ ok: true, skipped });
 });
 
 r.delete('/stock-takes/:id', (req, res) => {
@@ -223,14 +238,8 @@ r.post('/stock-transfers', (req, res) => {
   if (Number(b.from_warehouse_id) === Number(b.to_warehouse_id)) {
     return res.status(400).json({ error: 'Kho nguồn và kho đích phải khác nhau' });
   }
-  for (const it of items) {
-    const st = get('SELECT qty FROM stock WHERE product_id = ? AND warehouse_id = ?',
-      [it.product_id, b.from_warehouse_id]);
-    const p = get('SELECT name FROM products WHERE id = ?', [it.product_id]);
-    if ((st?.qty ?? 0) < Number(it.qty)) {
-      return res.status(400).json({ error: `"${p?.name}" chỉ còn ${st?.qty ?? 0} ở kho nguồn.` });
-    }
-  }
+  const short = stockShortage(items.map((it) => ({ productId: it.product_id, qty: it.qty })), b.from_warehouse_id);
+  if (short) return res.status(400).json({ error: `"${short.name}" chỉ còn ${short.have} ở kho nguồn.` });
 
   const result = tx(() => {
     const code = nextCode('stock_transfers', 'CK');

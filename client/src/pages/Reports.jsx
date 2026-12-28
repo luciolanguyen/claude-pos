@@ -102,6 +102,11 @@ function SalesReport({ r }) {
         />
       </div>
 
+      <p className="text-[13px] text-muted-ink">
+        Tính theo hoá đơn bán: doanh thu gồm thuế GTGT và phí giao, chưa trừ hàng khách trả lại.
+        Muốn xem doanh thu và lãi sau khi trừ hàng trả thì mở tab Kết quả kinh doanh.
+      </p>
+
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[13px] font-semibold text-muted-ink">Xem theo:</span>
         {[['day', 'Ngày'], ['month', 'Tháng'], ['user', 'Nhân viên'], ['customer', 'Khách hàng'], ['payment', 'Hình thức TT']].map(([k, l]) => (
@@ -180,7 +185,7 @@ function SalesReport({ r }) {
               <tr>
                 <td>TỔNG CỘNG</td>
                 <td className="num">{n(data.totals.orders)}</td>
-                <td className="num">{money(data.totals.revenue - data.totals.vat + data.totals.discount)}</td>
+                <td className="num">{money(data.rows.reduce((a, x) => a + x.subtotal, 0))}</td>
                 <td className="num">{money(data.totals.discount)}</td>
                 <td className="num">{money(data.totals.vat)}</td>
                 <td className="num">{money(data.totals.revenue)}</td>

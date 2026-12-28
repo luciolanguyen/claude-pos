@@ -17,7 +17,8 @@ import { Router } from 'express';
 import {
   all, get, run, tx, nextCode, addCashTx, defaultCashAccount, getSettings, resolveUnitId,
 } from '../db.js';
-import { createSale } from './sales.js';
+import { createSale, normalizeLines } from './sales.js';
+import { posPolicy, isApproverRole, peekApproval, consumeApproval, discountExposure } from '../policy.js';
 
 const r = Router();
 
@@ -32,6 +33,28 @@ function lineAmount(it) {
     : money(it.discount);
   return { gross, discount: Math.min(disc, gross), amount: gross - Math.min(disc, gross) };
 }
+
+/**
+ * Soát dòng hàng và mức giảm giá lúc lập / sửa đơn, y như hoá đơn bán. Giao đơn
+ * không soát giảm giá nữa, nên bỏ qua ở đây là thu ngân lập đơn giá 1 đồng rồi
+ * bấm giao là xong.
+ */
+function guardOrder(req, items) {
+  const b = req.body;
+  normalizeLines(items);
+  for (const k of ['discount', 'discount_percent', 'deposit']) {
+    if (b[k] && !(Number(b[k]) >= 0)) throw Object.assign(new Error('Giảm giá và tiền cọc không được là số âm.'), { status: 400 });
+  }
+  if (!req.user || isApproverRole(req.user.role)) return;
+  const max = posPolicy().cashierMaxDiscountPercent;
+  const exp = discountExposure(items, b.price_list_id, b);
+  if (exp.max_percent <= max + 0.001 || peekApproval(b.approval_token)) return;
+  throw Object.assign(new Error(`Đơn này giảm ${exp.max_percent}% so với bảng giá, vượt hạn mức ${max}% thu ngân được tự giảm. `
+    + 'Cần quản lý nhập mã PIN để duyệt.'), { status: 400, code: 'DISCOUNT_LIMIT', needs_approval: true });
+}
+const failOrder = (res, e) => res.status(e.status || 400).json({
+  error: e.message, code: e.code, needs_approval: e.needs_approval === true,
+});
 
 /** Tính lại tổng tiền của đơn từ các dòng hàng. */
 function totalsOf(items, b) {
@@ -55,6 +78,36 @@ function statusFromItems(orderId, current) {
   const allDone = rows.every((x) => x.delivered_qty >= x.qty - 0.0001);
   if (allDone) return 'done';
   return anyDone ? 'partial' : 'open';
+}
+
+/**
+ * Huỷ hoá đơn sinh ra từ một đợt giao: hàng coi như CHƯA giao, phần cọc đã trừ
+ * vào hoá đơn trả về lại cho đơn. Đơn đã huỷ rồi thì cọc không còn chỗ quay về —
+ * trả về số tiền đó để nơi gọi hoàn cho khách.
+ */
+export function undoDelivery(saleId) {
+  let refundDeposit = 0;
+  for (const d of all('SELECT * FROM sale_order_deliveries WHERE sale_id = ?', [saleId])) {
+    const o = get('SELECT * FROM sale_orders WHERE id = ?', [d.order_id]);
+    for (const it of all('SELECT product_id, unit_name, qty FROM sale_items WHERE sale_id = ?', [saleId])) {
+      let left = it.qty;
+      for (const line of all(`SELECT id, delivered_qty FROM sale_order_items
+                              WHERE order_id = ? AND product_id = ? AND unit_name = ? ORDER BY id DESC`,
+      [o.id, it.product_id, it.unit_name])) {
+        const take = Math.min(left, line.delivered_qty);
+        if (!(take > 0)) continue;
+        run('UPDATE sale_order_items SET delivered_qty = round(delivered_qty - ?, 6) WHERE id = ?', [take, line.id]);
+        left -= take;
+      }
+    }
+    run('UPDATE sale_orders SET deposit_used = MAX(0, deposit_used - ?) WHERE id = ?', [d.deposit_applied, o.id]);
+    run("UPDATE sale_order_deliveries SET deposit_applied = 0, note = COALESCE(note || ' | ', '') || 'Hoá đơn đã huỷ' WHERE id = ?", [d.id]);
+    if (o.status === 'cancelled') {
+      run('UPDATE sale_orders SET deposit = MAX(0, deposit - ?) WHERE id = ?', [d.deposit_applied, o.id]);
+      refundDeposit += d.deposit_applied;
+    } else refreshStatus(o.id);
+  }
+  return refundDeposit;
 }
 
 /** Cập nhật trạng thái đơn sau khi giao. */
@@ -436,14 +489,15 @@ function saveItems(orderId, items) {
     const { discount, amount } = lineAmount(it);
     run(`INSERT INTO sale_order_items(order_id, product_id, name_snapshot, unit_id, unit_name, factor,
                                       qty, delivered_qty, price, discount, discount_type,
-                                      discount_percent, amount, note)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                      discount_percent, amount, note, po_qty, po_at, po_note, po_user_id)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [orderId, it.product_id, it.name_snapshot || '',
         resolveUnitId(it.product_id, it.unit_id, it.unit_name),
         it.unit_name, num(it.factor, 1),
         num(it.qty), num(it.delivered_qty), money(it.price), discount,
         it.discount_type === 'percent' ? 'percent' : 'amount', num(it.discount_percent),
-        amount, it.note || null]);
+        amount, it.note || null,
+        num(it._po?.po_qty), it._po?.po_at ?? null, it._po?.po_note ?? null, it._po?.po_user_id ?? null]);
   }
 }
 
@@ -456,6 +510,8 @@ r.post('/orders', (req, res) => {
   if (!warehouseId) return res.status(400).json({ error: 'Chưa thiết lập kho' });
 
   try {
+    guardOrder(req, items);
+    for (const it of items) { it.delivered_qty = 0; it._po = null; }
     const out = tx(() => {
       const t = totalsOf(items, b);
       const code = b.code?.trim() || nextCode('sale_orders', 'DH');
@@ -486,9 +542,10 @@ r.post('/orders', (req, res) => {
       }
       return { id, code, total: t.total, deposit: dep };
     });
+    consumeApproval(b.approval_token);
     res.json(out);
   } catch (e) {
-    res.status(e.status || 400).json({ error: e.message, code: e.code });
+    failOrder(res, e);
   }
 });
 
@@ -502,18 +559,44 @@ r.put('/orders/:id', (req, res) => {
   const items = Array.isArray(b.items) ? b.items.filter((i) => num(i.qty) > 0) : [];
   if (!items.length) return res.status(400).json({ error: 'Đơn đặt hàng phải có ít nhất 1 mặt hàng' });
 
+  try { guardOrder(req, items); } catch (e) { return failOrder(res, e); }
+
   // Không cho hạ số lượng xuống dưới phần đã giao
-  const delivered = new Map(
-    all('SELECT product_id, unit_name, delivered_qty FROM sale_order_items WHERE order_id = ?', [o.id])
-      .map((x) => [`${x.product_id}|${x.unit_name}`, x.delivered_qty]));
-  for (const it of items) {
-    const done = delivered.get(`${it.product_id}|${it.unit_name}`) || 0;
-    if (num(it.qty) < done - 0.0001) {
+  /* Một món có thể nằm ở HAI dòng cùng đơn vị (khác giá, khác ghi chú). Cộng số đã giao
+     theo món rồi rải lại lần lượt cho các dòng — gán cả tổng cho từng dòng là đếm đôi. */
+  const keyOf = (x) => `${x.product_id}|${x.unit_name}`;
+  const delivered = new Map();
+  const ordered = new Map();     // số đã đặt mối: sửa đơn không được làm mất, kẻo đặt trùng
+  for (const x of all('SELECT * FROM sale_order_items WHERE order_id = ? ORDER BY id', [o.id])) {
+    delivered.set(keyOf(x), (delivered.get(keyOf(x)) || 0) + x.delivered_qty);
+    const po = ordered.get(keyOf(x)) || { po_qty: 0 };
+    ordered.set(keyOf(x), {
+      po_qty: po.po_qty + x.po_qty, po_at: po.po_at || x.po_at,
+      po_note: po.po_note || x.po_note, po_user_id: po.po_user_id || x.po_user_id,
+    });
+  }
+  const lines = new Map();
+  for (const it of items) lines.set(keyOf(it), [...(lines.get(keyOf(it)) || []), it]);
+  const r6 = (x) => Math.round(x * 1e6) / 1e6;
+  for (const [key, list] of lines) {
+    const done = r6(delivered.get(key) || 0);
+    const want = list.reduce((a, it) => a + num(it.qty), 0);
+    if (want < done - 0.0001) {
       return res.status(400).json({
-        error: `"${it.name_snapshot}" đã giao ${done} ${it.unit_name}, không hạ số lượng đặt xuống ${it.qty} được.`,
+        error: `"${list[0].name_snapshot}" đã giao ${done} ${list[0].unit_name}, không hạ số lượng đặt xuống ${r6(want)} được.`,
       });
     }
-    it.delivered_qty = done;
+    const po = ordered.get(key);
+    let left = done;
+    let poLeft = po?.po_qty || 0;
+    list.forEach((it, i) => {
+      const last = i === list.length - 1;
+      it.delivered_qty = r6(Math.min(left, num(it.qty)));
+      left -= it.delivered_qty;
+      const take = r6(last ? poLeft : Math.min(poLeft, num(it.qty)));
+      poLeft -= take;
+      it._po = take > 0 ? { ...po, po_qty: take } : null;
+    });
   }
   // Mặt hàng bị bỏ khỏi đơn mà đã giao rồi thì không cho bỏ
   for (const [key, done] of delivered) {
@@ -542,6 +625,7 @@ r.put('/orders/:id', (req, res) => {
       saveItems(o.id, items);
       refreshStatus(o.id);
     });
+    consumeApproval(b.approval_token);
     res.json({ ok: true });
   } catch (e) {
     res.status(400).json({ error: e.message });

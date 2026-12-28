@@ -11,12 +11,13 @@
    duyệt cũng tự duyệt cho mình được.
 
    Như mật khẩu đăng nhập, đây là hàng rào chống làm nhầm giữa người trong
-   tiệm chứ không phải lớp bảo mật: PIN lưu dạng chữ thường, 4 chữ số thì
-   thử hết cũng chỉ mười nghìn lần. Chặn gõ sai liên tiếp là để khỏi thử
+   tiệm chứ không phải lớp bảo mật: PIN có băm (passwords.js) nhưng 4 chữ số
+   thì thử hết cũng chỉ mười nghìn lần. Chặn gõ sai liên tiếp là để khỏi thử
    mò, không phải để chống người rành máy tính.
    ==================================================================== */
 import crypto from 'node:crypto';
-import { get, getSettings, tierPriceOf } from './db.js';
+import { all, get, getSettings, tierPriceOf } from './db.js';
+import { verifySecret } from './passwords.js';
 
 /* --------------------------- Chính sách chung ----------------------- */
 
@@ -99,9 +100,10 @@ export function verifyPin(pin, key = 'anon') {
   const s = String(pin ?? '').trim();
   if (!/^\d{4,8}$/.test(s)) throw fail('Mã PIN phải là từ 4 đến 8 chữ số.');
 
-  const u = get(
-    `SELECT id, full_name, role FROM users
-     WHERE pin = ? AND active = 1 AND role IN ('owner', 'manager')`, [s]);
+  const hit = all(`SELECT id, full_name, role, pin FROM users
+                   WHERE pin <> '' AND active = 1 AND role IN ('owner', 'manager')`)
+    .find((x) => verifySecret(s, x.pin));
+  const u = hit && { id: hit.id, full_name: hit.full_name, role: hit.role };
   if (!u) throw fail('Mã PIN không đúng, hoặc không phải mã của chủ cửa hàng / quản lý.');
 
   failures.delete(key);

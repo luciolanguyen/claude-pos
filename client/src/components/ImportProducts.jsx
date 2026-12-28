@@ -528,7 +528,7 @@ function CheckReport({ res, onPickCategory, busy }) {
           </summary>
           <ul className="px-3 pb-2 max-h-48 overflow-y-auto text-2xs text-amber-950 space-y-0.5">
             {warnings.map((w, i) => (
-              <li key={i}><b className="tabular">Dòng {w.line}</b> · {w.name}: {w.warning}</li>
+              <li key={i}>{w.line ? <><b className="tabular">Dòng {w.line}</b> · {w.name}: </> : null}{w.warning}</li>
             ))}
           </ul>
         </details>

@@ -9,12 +9,21 @@
                             đăng nhập trước)
      /chung-chi-tiem.crt    chứng chỉ gốc của tiệm (chỉ phần công khai)
      /api/tls-info          địa chỉ https, tên và vân tay chứng chỉ
+     /thanh-hoa-pos.apk     app Android (dựng bằng node tools/build-apk.mjs) —
+                            app tự nhận chứng chỉ tiệm, khỏi cài tay
 
    Không có gì bí mật đi ra ở đây: chứng chỉ gốc là phần công khai, khoá
    riêng không bao giờ rời data/tls.
    ==================================================================== */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { lanChoices } from './tls.js';
+
+/* App Android dùng chung cho mọi tiệm, nằm cạnh mã nguồn chứ không cạnh CSDL */
+const APK_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'data', 'android', 'thanh-hoa-pos.apk');
+const hasApk = () => fs.existsSync(APK_FILE);
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -62,6 +71,19 @@ export default function phone(state) {
       'Cache-Control': 'no-store',
     });
     res.send(state.info.caDer);
+  });
+
+  r.get('/thanh-hoa-pos.apk', (req, res) => {
+    if (!hasApk()) {
+      return res.status(404).type('text/plain; charset=utf-8')
+        .send('Chưa dựng app Android. Trên máy chủ chạy: node tools/build-apk.mjs');
+    }
+    res.set({
+      'Content-Type': 'application/vnd.android.package-archive',
+      'Content-Disposition': 'attachment; filename="thanh-hoa-pos.apk"',
+      'Cache-Control': 'no-store',
+    });
+    res.sendFile(APK_FILE);
   });
 
   r.get('/dien-thoai', (req, res) => {
@@ -123,6 +145,17 @@ function page(req, state) {
       <p>Đang vào bằng địa chỉ bảo mật, camera quét mã dùng được.</p>
       <a class="btn" href="/pos">${icon('cart')} Mở màn hình bán hàng</a>
     </section>` : `
+    ${(plat === 'android' || plat === 'desktop') && hasApk() ? `<section class="card ok">
+      <h2>${icon('download')} Điện thoại Android: cài app cho nhanh</h2>
+      <p>App <b>Thạnh Hoà POS</b> tự nhận chứng chỉ của tiệm — <b>khỏi làm 3 bước bên dưới</b>.</p>
+      <a class="btn" href="/thanh-hoa-pos.apk" download>${icon('download')} Tải app Android</a>
+      <ol class="steps">
+        <li>Mở tệp <code>thanh-hoa-pos.apk</code> vừa tải. Android hỏi thì cho phép <b>cài ứng dụng không rõ nguồn</b> từ Chrome.</li>
+        <li>Mở app, gõ địa chỉ máy chủ <b>${esc(phoneHost || primary || '')}</b>, cổng <b>${esc(String(req.socket.localPort || ''))}</b>, bấm <b>Kết nối</b>.</li>
+        <li>Bấm <b>Vào bán hàng</b>, đăng nhập như trên máy tính.</li>
+      </ol>
+      <p class="muted">Không muốn cài app thì làm theo 3 bước bên dưới để dùng bằng Chrome.</p>
+    </section>` : ''}
     ${plat === 'ios-other' ? `<section class="card warn"><p><b>Đang mở bằng Chrome trên iPhone.</b>
       Chép địa chỉ này sang <b>Safari</b> để tải chứng chỉ — iPhone chỉ cho cài từ Safari.</p></section>` : ''}
 

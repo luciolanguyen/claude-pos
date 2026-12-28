@@ -119,13 +119,21 @@ export async function startServer({ reset = true } = {}) {
   const deadline = Date.now() + 20000;
   for (;;) {
     try {
+      ownerToken = (await authAs('chu')).Authorization.slice(7);
       const info = await get('/system-info');
       /* Chốt chặn: tuyệt đối không cho bài kiểm thử chạy vào CSDL của tiệm */
       if (!/[\\/]test\.db$/.test(String(info.db_file))) {
         await stopServer();
         throw new Error(`Máy chủ thử đang mở nhầm CSDL: ${info.db_file}`);
       }
-      ownerToken = (await authAs('chu')).Authorization.slice(7);
+      /* Dữ liệu mẫu có tồn NGẪU NHIÊN: hôm nào món đầu danh sách ra 0 cái là bài bán
+         hàng đỏ oan. Đặt đủ tồn cho các món đầu danh sách — bài kiểm nào cũng lấy ở đó. */
+      if (reset) {
+        const wh = (await get('/warehouses')).find((w) => w.is_default)?.id;
+        for (const p of (await get('/products?page_size=10')).rows) {
+          if (p.track_stock) await post('/stock/adjust', { product_id: p.id, warehouse_id: wh, new_qty: 500 });
+        }
+      }
       return info;
     } catch (e) {
       if (String(e.message).startsWith('Máy chủ thử đang mở nhầm')) throw e;

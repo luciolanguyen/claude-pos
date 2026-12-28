@@ -56,7 +56,7 @@ export const CASH_CATEGORIES = {
 
 /* Nạp loại hệ thống vào bảng nếu chưa có. Chạy lúc khởi động, chạy lại vô hại:
    chỉ thêm dòng còn thiếu, không đụng tên chủ tiệm đã sửa. */
-function seedCategories() {
+export function seedCategories() {
   let order = 0;
   for (const dir of ['in', 'out']) {
     for (const c of CASH_CATEGORIES[dir]) {
@@ -153,6 +153,10 @@ r.get('/cash/accounts', (req, res) => {
     a.today_in = t.tin;
     a.today_out = t.tout;
   }
+  /* Quầy cần TÊN quỹ để chọn chỗ nộp tiền, không cần biết trong quỹ còn bao nhiêu */
+  if (!can(req, 'cash.manage')) {
+    for (const a of rows) for (const k of ['balance', 'today_in', 'today_out', 'opening_balance']) delete a[k];
+  }
   res.json(rows);
 });
 
@@ -173,7 +177,11 @@ r.post('/cash/accounts', (req, res) => {
 });
 
 r.put('/cash/accounts/:id', (req, res) => {
-  const b = req.body;
+  const cur = get('SELECT * FROM cash_accounts WHERE id = ?', [req.params.id]);
+  if (!cur) return res.status(404).json({ error: 'Không tìm thấy quỹ' });
+  /* Cột nào không gửi lên thì giữ nguyên — thiếu số dư đầu kỳ mà ghi 0 là quỹ lệch */
+  const b = { ...cur, ...req.body };
+  if (!String(b.name || '').trim()) return res.status(400).json({ error: 'Thiếu tên quỹ' });
   run(`UPDATE cash_accounts SET name = ?, type = ?, bank_name = ?, account_no = ?,
          opening_balance = ?, sort_order = ?, active = ? WHERE id = ?`,
     [b.name, b.type || 'cash', b.bank_name || null, b.account_no || null,

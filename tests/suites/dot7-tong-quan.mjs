@@ -17,6 +17,9 @@ export default async function run() {
     product_id: p.id, unit_id: unit.id, unit_name: unit.unit_name, factor: 1, qty: 1, price: 100000, ...extra,
   });
 
+  /* Dữ liệu mẫu có tồn ngẫu nhiên — đặt đủ hàng để bài này không hên xui */
+  await post('/stock/adjust', { product_id: p.id, warehouse_id: wh, new_qty: 50 });
+
   /* Hạn đổi trả mặc định 7 ngày sẽ chặn trả hàng của năm 2020 — tắt tạm */
   const st = await get('/settings');
   await put('/settings', { pos: { ...st.pos, return_days: 0 } });

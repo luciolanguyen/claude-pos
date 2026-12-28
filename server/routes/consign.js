@@ -286,7 +286,12 @@ r.post('/consign-settlements', (req, res) => {
             note: `Trả tiền hàng gửi bán ${code} — ${list.length} món`,
           });
           if (cashTx) {
-            run('UPDATE consign_settlements SET cash_tx_id = ? WHERE id = ?', [cashTx.id, settlementId]);
+            /* Chi luôn lúc chốt cũng là MỘT LẦN TRẢ: thiếu hai dòng này thì đợt vừa trả
+               xong vẫn hiện "còn nợ", bấm trả lần nữa là tiền ra két hai lần */
+            run('UPDATE consign_settlements SET cash_tx_id = ?, paid = payout WHERE id = ?', [cashTx.id, settlementId]);
+            run(`INSERT INTO consign_payments(settlement_id, amount, account_id, cash_tx_id, user_id, note)
+                 VALUES(?, ?, ?, ?, ?, 'Trả ngay lúc chốt')`,
+            [settlementId, payout, accountId, cashTx.id, b.user_id || req.user?.id || null]);
           }
         }
         made.push({ id: settlementId, code, partner_id: pid, partner_name: name,
@@ -539,10 +544,14 @@ r.get('/consign-statement', (req, res) => {
   const discountBefore = get(`
     SELECT COALESCE(SUM(discount), 0) AS v FROM consign_settlements
     WHERE partner_id = ? AND date(ts) < date(?)`, [partnerId, from]).v;
-  const paidBefore = get(`
-    SELECT COALESCE(SUM(ct.amount), 0) AS v
-    FROM cash_live ct JOIN consign_settlements st ON st.id = ct.ref_id
-    WHERE ct.ref_type = 'consign_settlement' AND st.partner_id = ? AND date(ct.ts) < date(?)`, [partnerId, from]).v;
+  /* Tiền đã chi có HAI loại phiếu: trả từng đợt (consign_settlement) và trả gộp nhiều
+     đợt (consign_partner). Quên loại sau là phiếu đối chiếu báo tiệm còn nợ khống. */
+  const PAID = `
+    FROM cash_live ct LEFT JOIN consign_settlements st ON st.id = ct.ref_id AND ct.ref_type = 'consign_settlement'
+    WHERE ((ct.ref_type = 'consign_settlement' AND st.partner_id = ?)
+        OR (ct.ref_type = 'consign_partner' AND ct.ref_id = ?))`;
+  const paidBefore = get(`SELECT COALESCE(SUM(ct.amount), 0) AS v ${PAID} AND date(ct.ts) < date(?)`,
+    [partnerId, partnerId, from]).v;
   const opening = soldBefore - discountBefore - paidBefore;
 
   const sold = all(`
@@ -563,11 +572,9 @@ r.get('/consign-statement', (req, res) => {
     WHERE st.partner_id = ? AND date(st.ts) BETWEEN date(?) AND date(?)
     ORDER BY st.ts, st.id`, [partnerId, from, to]);
   const payments = all(`
-    SELECT ct.id, ct.code, ct.ts, ct.amount, st.code AS settlement_code
-    FROM cash_live ct JOIN consign_settlements st ON st.id = ct.ref_id
-    WHERE ct.ref_type = 'consign_settlement' AND st.partner_id = ?
-      AND date(ct.ts) BETWEEN date(?) AND date(?)
-    ORDER BY ct.ts, ct.id`, [partnerId, from, to]);
+    SELECT ct.id, ct.code, ct.ts, ct.amount, COALESCE(st.code, ct.ref_code, 'Trả gộp') AS settlement_code
+    ${PAID} AND date(ct.ts) BETWEEN date(?) AND date(?)
+    ORDER BY ct.ts, ct.id`, [partnerId, partnerId, from, to]);
 
   const sum = (list, key) => list.reduce((a, x) => a + (Number(x[key]) || 0), 0);
   const soldPayable = sum(sold, 'payable');

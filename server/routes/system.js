@@ -1,14 +1,27 @@
 import { Router } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { issueToken } from '../guard.js';
-import { all, get, run, tx, getSettings, setSetting, DB_FILE, db, WARRANTY_DIR, PRODUCT_DIR, PAYROLL_DIR, ensureBarcodeRegistry } from '../db.js';
+import { DatabaseSync } from 'node:sqlite';
+import { issueToken, can, isLoginRequired } from '../guard.js';
+import { seedCategories } from './cash.js';
+import { ROLE_LABEL } from '../permissions.js';
+import { hashSecret, verifySecret, isHashed } from '../passwords.js';
+import { backupNow, listBackups, backupPath, BACKUP_DIR, state as backupState } from '../backup.js';
+import { all, get, run, tx, getSettings, setSetting, DB_FILE, db, WARRANTY_DIR, PRODUCT_DIR, PAYROLL_DIR, ensureBarcodeRegistry,
+  hashPlainSecrets, logActivity } from '../db.js';
 
 const r = Router();
 
 /* =========================== THIẾT LẬP ============================= */
 
-r.get('/settings', (req, res) => res.json(getSettings()));
+r.get('/settings', (req, res) => {
+  const s = getSettings();
+  if (!isLoginRequired() || req.user) return res.json(s);
+  /* Chưa đăng nhập: chỉ đủ để vẽ màn hình đăng nhập */
+  return res.json({
+    store: { name: s.store?.name, slogan: s.store?.slogan }, theme: s.theme, pos: { skip_login: false },
+  });
+});
 
 r.put('/settings', (req, res) => {
   const body = req.body || {};
@@ -34,20 +47,32 @@ function normPin(pin, userId) {
   if (!/^\d{4,8}$/.test(p)) {
     throw Object.assign(new Error('Mã PIN phải là từ 4 đến 8 chữ số.'), { status: 400 });
   }
-  if (get('SELECT id FROM users WHERE pin = ? AND id <> ?', [p, Number(userId) || 0])) {
+  if (all("SELECT pin FROM users WHERE pin <> '' AND id <> ?", [Number(userId) || 0])
+    .some((u) => verifySecret(p, u.pin))) {
     throw Object.assign(new Error(
       'Mã PIN này đã có người khác dùng. Mỗi người một mã, để còn biết ai là người duyệt.'),
     { status: 400 });
   }
-  return p;
+  return hashSecret(p);
 }
 
-/* Không bao giờ trả mã PIN ra ngoài, chỉ báo có hay chưa có. */
+/* Không bao giờ trả mã PIN ra ngoài. Người chưa đăng nhập chỉ thấy tên để bấm chọn;
+   có hay chưa có PIN thì chỉ người quản thiết lập biết. */
 r.get('/users', (req, res) => {
-  res.json(all(`SELECT id, username, full_name, role, phone, active, created_at,
-                      (pin IS NOT NULL AND pin <> '') AS has_pin
-               FROM users ORDER BY id`));
+  const rows = all(`SELECT id, username, full_name, role, phone, active, created_at,
+                           (pin IS NOT NULL AND pin <> '') AS has_pin
+                    FROM users ORDER BY id`);
+  if (can(req, 'settings.manage')) return res.json(rows);
+  if (!req.user) {
+    return res.json(rows.filter((u) => u.active)
+      .map(({ id, username, full_name, active }) => ({ id, username, full_name, active })));
+  }
+  return res.json(rows.map(({ id, username, full_name, role, phone, active }) => (
+    { id, username, full_name, role, phone, active })));
 });
+
+const ownerCount = () => get("SELECT COUNT(*) AS n FROM users WHERE role = 'owner' AND active = 1").n;
+const LAST_OWNER = 'Phải còn ít nhất một tài khoản Chủ cửa hàng đang dùng.';
 
 r.post('/users', (req, res) => {
   const b = req.body;
@@ -57,11 +82,12 @@ r.post('/users', (req, res) => {
   if (get('SELECT id FROM users WHERE username = ?', [b.username.trim()])) {
     return res.status(400).json({ error: 'Tên đăng nhập đã tồn tại' });
   }
+  if (b.role && !ROLE_LABEL[b.role]) return res.status(400).json({ error: 'Vai trò không hợp lệ' });
   let pin;
   try { pin = normPin(b.pin, 0); } catch (e) { return res.status(400).json({ error: e.message }); }
   const info = run(
     'INSERT INTO users(username, password, full_name, role, phone, pin) VALUES(?, ?, ?, ?, ?, ?)',
-    [b.username.trim(), b.password || '1234', b.full_name.trim(), b.role || 'cashier', b.phone || null,
+    [b.username.trim(), hashSecret(b.password || '1234'), b.full_name.trim(), b.role || 'cashier', b.phone || null,
       pin ?? null]);
   res.json(get(`SELECT id, username, full_name, role, phone, active,
                        (pin IS NOT NULL AND pin <> '') AS has_pin FROM users WHERE id = ?`,
@@ -69,34 +95,37 @@ r.post('/users', (req, res) => {
 });
 
 r.put('/users/:id', (req, res) => {
-  const b = req.body;
-  /* Đổi mật khẩu, đổi vai trò hay khoá tài khoản: mã đăng nhập cũ của người
-     đó trên mọi máy hết hiệu lực ngay — thu ngân bị cho nghỉ không thể giữ
-     máy đã đăng nhập sẵn mà làm tiếp. */
-  const cur = get('SELECT role, active FROM users WHERE id = ?', [req.params.id]);
-  if (cur && (b.password || (b.role && b.role !== cur.role) || (b.active === 0 && cur.active))) {
-    run('UPDATE users SET token_ver = token_ver + 1 WHERE id = ?', [req.params.id]);
+  const cur = get('SELECT * FROM users WHERE id = ?', [req.params.id]);
+  if (!cur) return res.status(404).json({ error: 'Không tìm thấy người dùng này' });
+  const b = { ...cur, password: undefined, pin: undefined, ...req.body };
+  if (!String(b.full_name || '').trim()) return res.status(400).json({ error: 'Thiếu họ tên' });
+  if (!ROLE_LABEL[b.role]) return res.status(400).json({ error: 'Vai trò không hợp lệ' });
+  const active = Number(b.active) === 0 ? 0 : 1;
+  if (cur.role === 'owner' && cur.active && (b.role !== 'owner' || !active) && ownerCount() <= 1) {
+    return res.status(400).json({ error: LAST_OWNER, code: 'LAST_OWNER' });
   }
   let pin;
-  try { pin = normPin(b.pin, req.params.id); } catch (e) { return res.status(400).json({ error: e.message }); }
-  if (pin !== undefined) run('UPDATE users SET pin = ? WHERE id = ?', [pin, req.params.id]);
-  if (b.password) {
-    run('UPDATE users SET full_name = ?, role = ?, phone = ?, active = ?, password = ? WHERE id = ?',
-      [b.full_name, b.role, b.phone || null, b.active === 0 ? 0 : 1, b.password, req.params.id]);
-  } else {
+  try { pin = normPin(b.pin, cur.id); } catch (e) { return res.status(400).json({ error: e.message }); }
+  tx(() => {
+    /* Đổi mật khẩu, đổi vai trò hay khoá tài khoản: mã đăng nhập cũ của người
+       đó trên mọi máy hết hiệu lực ngay — thu ngân bị cho nghỉ không thể giữ
+       máy đã đăng nhập sẵn mà làm tiếp. */
+    if (b.password || b.role !== cur.role || (!active && cur.active)) {
+      run('UPDATE users SET token_ver = token_ver + 1 WHERE id = ?', [cur.id]);
+    }
+    if (pin !== undefined) run('UPDATE users SET pin = ? WHERE id = ?', [pin, cur.id]);
+    if (b.password) run('UPDATE users SET password = ? WHERE id = ?', [hashSecret(b.password), cur.id]);
     run('UPDATE users SET full_name = ?, role = ?, phone = ?, active = ? WHERE id = ?',
-      [b.full_name, b.role, b.phone || null, b.active === 0 ? 0 : 1, req.params.id]);
-  }
+      [String(b.full_name).trim(), b.role, b.phone || null, active, cur.id]);
+  });
   res.json(get(`SELECT id, username, full_name, role, phone, active,
-                       (pin IS NOT NULL AND pin <> '') AS has_pin FROM users WHERE id = ?`,
-    [req.params.id]));
+                       (pin IS NOT NULL AND pin <> '') AS has_pin FROM users WHERE id = ?`, [cur.id]));
 });
 
 r.delete('/users/:id', (req, res) => {
-  const owners = get("SELECT COUNT(*) AS n FROM users WHERE role = 'owner' AND active = 1").n;
-  const u = get('SELECT role FROM users WHERE id = ?', [req.params.id]);
-  if (u?.role === 'owner' && owners <= 1) {
-    return res.status(400).json({ error: 'Phải còn ít nhất một tài khoản Chủ cửa hàng.' });
+  const u = get('SELECT role, active FROM users WHERE id = ?', [req.params.id]);
+  if (u?.role === 'owner' && u.active && ownerCount() <= 1) {
+    return res.status(400).json({ error: LAST_OWNER, code: 'LAST_OWNER' });
   }
   run('UPDATE users SET active = 0, token_ver = token_ver + 1 WHERE id = ?', [req.params.id]);
   res.json({ ok: true });
@@ -123,7 +152,7 @@ r.post('/login', (req, res) => {
     });
   }
   const u = get('SELECT * FROM users WHERE username = ? AND active = 1', [String(username || '')]);
-  if (!u || u.password !== password) {
+  if (!u || !verifySecret(password, u.password)) {
     const cur = f && now - f.first < FAIL_WINDOW ? f : { n: 0, first: now, until: 0 };
     cur.n += 1;
     if (cur.n >= FAIL_MAX) { cur.until = now + FAIL_WINDOW; cur.n = 0; cur.first = now; }
@@ -199,32 +228,127 @@ r.get('/backup', (req, res) => {
   res.send(JSON.stringify(dump, null, 2));
 });
 
-/** Nhập lại dữ liệu từ file sao lưu (ghi đè toàn bộ). */
+/* Thiếu một trong các bảng này thì không phải file sao lưu nguyên vẹn. Trước đây
+   vẫn báo "thành công" trong khi hàng hoá, hoá đơn đã bị xoá sạch. */
+const CORE_TABLES = ['settings', 'users', 'warehouses', 'price_lists', 'products', 'product_units',
+  'product_prices', 'suppliers', 'customers', 'stock', 'stock_moves', 'purchases', 'purchase_items',
+  'sales', 'sale_items', 'cash_accounts', 'cash_transactions'];
+
+/** Sao lưu ngay trước việc không quay lại được. Không lưu được thì KHÔNG làm tiếp. */
+function snapshotFirst() {
+  try { return backupNow('truoc'); } catch (e) {
+    throw Object.assign(new Error(`Không tạo được bản sao lưu an toàn nên chưa làm gì cả: ${e.message}`), { status: 500 });
+  }
+}
+
+/** Ghi đè toàn bộ dữ liệu bằng một bản sao lưu { bảng: [dòng] }. */
+function restoreDump(dump) {
+  const bad = (m) => Object.assign(new Error(m), { status: 400 });
+  const miss = CORE_TABLES.filter((t) => !Array.isArray(dump[t]));
+  if (miss.length) throw bad(`File sao lưu thiếu dữ liệu (${miss.join(', ')}). Chưa thay đổi gì.`);
+  if (!dump.users.some((u) => u.role === 'owner' && u.active)) {
+    throw bad('File sao lưu không có tài khoản Chủ cửa hàng nào đang dùng — khôi phục xong sẽ không vào được. Chưa thay đổi gì.');
+  }
+  const older = TABLES.filter((t) => !Array.isArray(dump[t]));
+  const current = new Map(all('SELECT * FROM users').map((u) => [u.id, u]));
+  /* File cũ lưu mật khẩu chữ thường: trùng với mật khẩu đang dùng thì giữ bản băm
+     hiện có, khỏi bắt cả tiệm đăng nhập lại vô cớ */
+  dump.users = dump.users.map((u) => {
+    const c = current.get(u.id);
+    return c && !isHashed(u.password) && verifySecret(u.password, c.password) ? { ...u, password: c.password } : u;
+  });
+  const safety = snapshotFirst();
+  /* PRAGMA foreign_keys không có tác dụng bên trong giao dịch, phải đặt ở ngoài */
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    tx(() => {
+      for (const t of [...TABLES].reverse()) run(`DELETE FROM ${t}`);
+      for (const t of TABLES) {
+        const rows = dump[t];
+        if (!Array.isArray(rows) || !rows.length) continue;
+        /* Chỉ nhận cột có thật — tên cột trong file không được chui vào câu lệnh */
+        const known = new Set(all(`PRAGMA table_info(${t})`).map((x) => x.name));
+        const cols = Object.keys(rows[0]).filter((x) => known.has(x));
+        const stmt = db.prepare(`INSERT INTO ${t}(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`);
+        for (const row of rows) stmt.run(...cols.map((x) => row[x] ?? null));
+      }
+      hashPlainSecrets();
+      /* Mã đăng nhập trên các máy chỉ còn dùng được nếu đúng là người đó, không đổi gì */
+      for (const u of all('SELECT * FROM users')) {
+        const c = current.get(u.id);
+        const same = c && c.username === u.username && c.role === u.role && c.active === u.active && c.password === u.password;
+        const top = Math.max(Number(u.token_ver) || 0, Number(c?.token_ver) || 0);
+        run('UPDATE users SET token_ver = ? WHERE id = ?', [same ? top : top + 1, u.id]);
+      }
+    });
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+  /* File sao lưu từ trước plan 30 không có sổ mã vạch và bộ đếm: dựng lại */
+  ensureBarcodeRegistry();
+  seedCategories();
+  const broken = all('PRAGMA foreign_key_check').length;
+  const warnings = [];
+  if (older.length) warnings.push(`File từ bản cũ, chưa có ${older.length} bảng mới (${older.join(', ')}) nên các phần đó đang trống.`);
+  if (broken) warnings.push(`Có ${broken} dòng tham chiếu tới dữ liệu không còn trong file.`);
+  logActivity(null, 'restore', 'system', null, `Khôi phục dữ liệu, bản trước đó: ${safety}`);
+  return {
+    ok: true, safety_backup: safety, warnings,
+    message: ['Khôi phục dữ liệu thành công. Dữ liệu cũ đã được sao lưu lại trước đó.', ...warnings].join(' '),
+  };
+}
+
+/** Nhập lại dữ liệu từ file sao lưu JSON (ghi đè toàn bộ). */
 r.post('/restore', (req, res) => {
   const dump = req.body;
   if (!dump?._meta || dump._meta.app !== 'thanh-hoa-pos') {
     return res.status(400).json({ error: 'File sao lưu không hợp lệ (không phải bản sao lưu của phần mềm này).' });
   }
   try {
-    db.exec('PRAGMA foreign_keys = OFF');
-    tx(() => {
-      for (const t of [...TABLES].reverse()) run(`DELETE FROM ${t}`);
-      for (const t of TABLES) {
-        const rows = dump[t];
-        if (!Array.isArray(rows) || !rows.length) continue;
-        const cols = Object.keys(rows[0]);
-        const sql = `INSERT INTO ${t}(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`;
-        const stmt = db.prepare(sql);
-        for (const row of rows) stmt.run(...cols.map((c) => row[c] ?? null));
-      }
-    });
-    db.exec('PRAGMA foreign_keys = ON');
-    /* File sao lưu từ trước plan 30 không có sổ mã vạch và bộ đếm: dựng lại */
-    ensureBarcodeRegistry();
-    res.json({ ok: true, message: 'Khôi phục dữ liệu thành công. Hãy tải lại trang.' });
+    res.json(restoreDump(dump));
   } catch (e) {
-    db.exec('PRAGMA foreign_keys = ON');
-    res.status(400).json({ error: 'Khôi phục thất bại: ' + e.message });
+    res.status(e.status || 400).json({ error: 'Khôi phục thất bại: ' + e.message });
+  }
+});
+
+/* ---------------------- Bản sao lưu nằm trên máy chủ ------------------ */
+
+r.get('/backups', (req, res) => {
+  res.json({ dir: BACKUP_DIR, last_error: backupState.last_error, rows: listBackups() });
+});
+
+r.post('/backups', (req, res) => {
+  try { res.json({ ok: true, name: backupNow('tay') }); } catch (e) {
+    res.status(500).json({ error: 'Không sao lưu được: ' + e.message });
+  }
+});
+
+r.get('/backups/:name', (req, res) => {
+  const p = backupPath(req.params.name);
+  if (!p) return res.status(404).json({ error: 'Không tìm thấy bản sao lưu này.' });
+  res.download(p, req.params.name);
+});
+
+/** Khôi phục từ một bản trên máy chủ. Gõ xác nhận vì ghi đè toàn bộ. */
+r.post('/backups/:name/restore', (req, res) => {
+  const p = backupPath(req.params.name);
+  if (!p) return res.status(404).json({ error: 'Không tìm thấy bản sao lưu này.' });
+  if (req.body?.confirm !== 'KHOI-PHUC') {
+    return res.status(400).json({ error: 'Cần gõ đúng chuỗi xác nhận để thực hiện.' });
+  }
+  let src;
+  try {
+    src = new DatabaseSync(p, { readOnly: true });
+    const have = new Set(src.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((x) => x.name));
+    const dump = {};
+    for (const t of TABLES) if (have.has(t)) dump[t] = src.prepare(`SELECT * FROM ${t}`).all();
+    src.close();
+    src = null;
+    res.json(restoreDump(dump));
+  } catch (e) {
+    res.status(e.status || 400).json({ error: 'Khôi phục thất bại: ' + e.message });
+  } finally {
+    src?.close();
   }
 });
 
@@ -248,6 +372,8 @@ r.post('/clear-transactions', (req, res) => {
   if (req.body?.confirm !== 'XOA-DU-LIEU') {
     return res.status(400).json({ error: 'Cần gõ đúng chuỗi xác nhận để thực hiện.' });
   }
+  let safety;
+  try { safety = snapshotFirst(); } catch (e) { return res.status(500).json({ error: e.message }); }
   tx(() => {
     // Chỉ xoá chứng từ. Giữ lại danh mục: hàng hoá, định mức, khách, NCC, nhà xe.
     /* Gán tiền thu nợ và phiếu đổi hàng là chứng từ, xoá trước bảng cha */
@@ -283,7 +409,7 @@ r.post('/clear-transactions', (req, res) => {
   try {
     for (const name of fs.readdirSync(PAYROLL_DIR)) fs.unlinkSync(path.join(PAYROLL_DIR, name));
   } catch { /* thư mục trống */ }
-  res.json({ ok: true, message: 'Đã xoá dữ liệu giao dịch. Danh mục hàng hoá, định mức, khách hàng, NCC, nhà xe và hồ sơ nhân viên được giữ nguyên.' });
+  res.json({ ok: true, safety_backup: safety, message: 'Đã xoá dữ liệu giao dịch (đã sao lưu lại trước khi xoá). Danh mục hàng hoá, định mức, khách hàng, NCC, nhà xe và hồ sơ nhân viên được giữ nguyên.' });
 });
 
 /* ==================================================================== *
@@ -296,7 +422,7 @@ r.post('/clear-transactions', (req, res) => {
  *   - bảng users (tài khoản)
  *   - thiết lập cửa hàng, in ấn, bán hàng, bảo hành
  *
- * KHÔNG lấy lại được. Đòi gõ đúng chuỗi xác nhận, và giao diện bắt tải
+ * Có sao lưu CSDL trước khi xoá, nhưng ảnh thì KHÔNG lấy lại được. Đòi gõ đúng chuỗi xác nhận, và giao diện bắt tải
  * file sao lưu trước khi cho bấm.
  * ==================================================================== */
 
@@ -343,17 +469,20 @@ r.post('/reset-all', (req, res) => {
     before[t] = get(`SELECT COUNT(*) AS n FROM ${t}`).n;
   }
 
+  let safety;
+  try { safety = snapshotFirst(); } catch (e) { return res.status(500).json({ error: e.message }); }
+
   let photosDeleted = 0;
   try {
+    db.exec('PRAGMA foreign_keys = OFF');   // trong tx() thì lệnh này không có tác dụng
     tx(() => {
-      db.exec('PRAGMA foreign_keys = OFF');
       for (const t of ORDER) run(`DELETE FROM ${t}`);
       /* Về như máy mới: sổ mã vạch trống, hai bộ đếm đếm lại từ 1 */
       run('DELETE FROM barcodes');
       run('UPDATE barcode_counter SET next_value = 1');
       run("DELETE FROM sqlite_sequence WHERE name NOT IN ('users')");
-      db.exec('PRAGMA foreign_keys = ON');
     });
+    db.exec('PRAGMA foreign_keys = ON');
   } catch (e) {
     db.exec('PRAGMA foreign_keys = ON');
     return res.status(500).json({ error: 'Không xoá được: ' + e.message });
@@ -370,6 +499,7 @@ r.post('/reset-all', (req, res) => {
   }
 
   /* Dựng lại những thứ tối thiểu để phần mềm chạy được ngay */
+  seedCategories();   // loại thu chi có sẵn chỉ nạp lúc khởi động — nạp lại ngay, khỏi phải bật lại máy chủ
   run("INSERT INTO warehouses(code, name, is_default, active) VALUES('KHO', 'Kho cửa hàng', 1, 1)");
   run("INSERT INTO price_lists(code, name, is_default, sort_order) VALUES('LE', 'Giá lẻ', 1, 1)");
   run(`INSERT INTO cash_accounts(code, name, type, opening_balance, active, sort_order)
@@ -379,8 +509,10 @@ r.post('/reset-all', (req, res) => {
     ok: true,
     deleted: before,
     photos_deleted: photosDeleted,
+    safety_backup: safety,
     message: 'Đã xoá sạch dữ liệu. Tài khoản đăng nhập và thông tin cửa hàng được giữ lại. '
-      + 'Đã dựng lại kho mặc định, bảng giá lẻ và quỹ tiền mặt để phần mềm chạy được ngay.',
+      + 'Đã dựng lại kho mặc định, bảng giá lẻ và quỹ tiền mặt để phần mềm chạy được ngay. '
+      + `Bản sao lưu trước khi xoá nằm ở ${BACKUP_DIR} — giao máy cho tiệm khác thì xoá thư mục đó.`,
   });
 });
 

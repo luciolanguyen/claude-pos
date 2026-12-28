@@ -14,7 +14,7 @@
    nháp cất trên máy chủ, nên mở lại được từ bất kỳ máy nào trong tiệm.
    ==================================================================== */
 import { Router } from 'express';
-import { all, get, run, nextCode, pageParams } from '../db.js';
+import { all, get, run, tx, nextCode, pageParams } from '../db.js';
 
 const r = Router();
 
@@ -164,6 +164,11 @@ r.put('/products/:id/suppliers', (req, res) => {
   const seen = new Set();
   let primaryTaken = false;
 
+  tx(() => {
+  /* Báo giá của mối nằm cùng bảng nhưng form này không gửi lên — giữ lại, kẻo sửa
+     danh sách mối một lần là mất hết báo giá đã nhập */
+  const old = new Map(all('SELECT supplier_id, quote_price, quote_at FROM product_suppliers WHERE product_id = ?',
+    [productId]).map((x) => [x.supplier_id, x]));
   run('DELETE FROM product_suppliers WHERE product_id = ?', [productId]);
   for (const x of list) {
     const sid = Number(x.supplier_id);
@@ -172,11 +177,13 @@ r.put('/products/:id/suppliers', (req, res) => {
     seen.add(sid);
     const primary = x.is_primary && !primaryTaken ? 1 : 0;
     if (primary) primaryTaken = true;
-    run(`INSERT INTO product_suppliers(product_id, supplier_id, is_primary, supplier_sku, last_price, note)
-         VALUES(?, ?, ?, ?, ?, ?)`,
+    run(`INSERT INTO product_suppliers(product_id, supplier_id, is_primary, supplier_sku, last_price, note, quote_price, quote_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
       [productId, sid, primary, x.supplier_sku || null,
-        Math.round(Number(x.last_price) || 0), x.note || null]);
+        Math.round(Number(x.last_price) || 0), x.note || null,
+        old.get(sid)?.quote_price ?? 0, old.get(sid)?.quote_at ?? null]);
   }
+  });
   res.json(all(`
     SELECT ps.*, s.name, s.phone FROM product_suppliers ps
     JOIN suppliers s ON s.id = ps.supplier_id

@@ -29,7 +29,10 @@ import { cleanupPayrollPhotos } from './payroll.js';
 import phone from './phone.js';
 import { ensureTls, lanChoices } from './tls.js';
 import { DB_FILE } from './db.js';
-import { permFor } from './access-map.js';
+import { permFor, isPublic } from './access-map.js';
+import { isApproverRole } from './policy.js';
+import { idempotency } from './idempotency.js';
+import { dailyBackup } from './backup.js';
 import { whoami, isLoginRequired, issueToken } from './guard.js';
 import { permsOf, PERMISSIONS, ROLE_LABEL, ROLE_PERMISSIONS } from './permissions.js';
 
@@ -75,7 +78,7 @@ app.use('/api', (req, res, next) => {
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-payroll-token');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-payroll-token, x-idempotency-key');
   if (req.method === 'OPTIONS') return res.sendStatus(200);
   next();
 });
@@ -115,17 +118,19 @@ app.use(phone(tlsState));
    gọn mắt — chặn thật phải nằm ở đây, không thì gõ thẳng địa chỉ là qua. */
 app.use('/api', (req, res, next) => {
   if (!isLoginRequired()) return next();
-  const perm = permFor(req.method, req.path);
-  if (!perm) return next();
-
   const u = whoami(req);
+  if (isPublic(req.method, req.path)) {
+    if (u?.active) req.user = u;
+    return next();
+  }
+  const perm = permFor(req.method, req.path);
   if (!u) {
     return res.status(401).json({ error: 'Chưa đăng nhập. Hãy đăng nhập lại.', code: 'NO_AUTH' });
   }
   if (!u.active) {
     return res.status(403).json({ error: 'Tài khoản đã bị khoá.', code: 'INACTIVE' });
   }
-  if (!permsOf(u.role).includes(perm)) {
+  if (perm && !permsOf(u.role).includes(perm)) {
     return res.status(403).json({
       error: `Bạn không có quyền "${PERMISSIONS[perm] || perm}". `
            + 'Việc này cần chủ cửa hàng hoặc quản lý.',
@@ -133,6 +138,25 @@ app.use('/api', (req, res, next) => {
     });
   }
   req.user = u;
+  next();
+});
+
+/* Người lập chứng từ là người ĐANG ĐĂNG NHẬP, không phải số user_id máy khách
+   khai — không thì thu ngân ghi hoá đơn dưới tên chủ tiệm được. Lùi ngày chứng
+   từ cũng chỉ chủ / quản lý làm được. Bảng lương dùng user_id với nghĩa khác
+   (nối nhân viên với tài khoản), thiết lập và khôi phục thì thân là dữ liệu. */
+const RAW_BODY = /^\/(payroll|settings|restore|users|loyalty)(\/|$)/;
+app.use('/api', (req, res, next) => {
+  const b = req.body;
+  /* Dòng trống (null) lẫn trong danh sách thì bỏ, khỏi nổ ở từng nơi đọc dòng */
+  if (b && typeof b === 'object' && !Array.isArray(b) && !req.path.startsWith('/restore')) {
+    for (const k of Object.keys(b)) if (Array.isArray(b[k])) b[k] = b[k].filter((x) => x !== null);
+  }
+  if (req.user && b && typeof b === 'object' && !Array.isArray(b)
+    && ['POST', 'PUT'].includes(req.method) && !RAW_BODY.test(req.path)) {
+    if (req.method === 'POST' || b.user_id !== undefined) b.user_id = req.user.id;
+    if (!isApproverRole(req.user.role)) delete b.ts;
+  }
   next();
 });
 
@@ -186,6 +210,9 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+/* Đứng SAU lớp cắt giá vốn: nhớ dữ liệu gốc, trả lại vẫn đi qua lớp cắt */
+app.use('/api', idempotency);
+
 app.use('/api', payroll, loyalty, debts, barcodes, catalog, partners, purchases, sales, posExtras, orders, requisitions, drafts,
   consign, inventory, production, warranty, cash, reports, system);
 
@@ -193,8 +220,14 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'Không tìm thấy 
 
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
+  /* Thân gửi lên hỏng hoặc quá lớn là lỗi của lời gọi, không phải máy chủ hỏng */
+  const status = Number(err.status || err.statusCode);
+  if (status >= 400 && status < 500) {
+    const text = { 'entity.parse.failed': 'Dữ liệu gửi lên không đọc được.', 'entity.too.large': 'Dữ liệu gửi lên quá lớn.' };
+    return res.status(status).json({ error: text[err.type] || err.message, code: err.code });
+  }
   console.error('[LỖI]', err);
-  res.status(500).json({ error: err.message || 'Lỗi máy chủ' });
+  return res.status(500).json({ error: err.message || 'Lỗi máy chủ' });
 });
 
 // Phục vụ giao diện đã build (chế độ chạy thật trong tiệm)
@@ -223,6 +256,9 @@ const cleanupAll = () => {
 };
 cleanupAll();
 setInterval(cleanupAll, 24 * 60 * 60 * 1000).unref();
+
+dailyBackup();
+setInterval(dailyBackup, 60 * 60 * 1000).unref();
 
 /* ------------------------------ HTTPS nội bộ ------------------------------ */
 let httpsServer = null;
