@@ -25,6 +25,7 @@ import {
   Spinner, Badge, Combo, Textarea, QtyInput, SearchInput, TotalRow, ErrorBox,
 } from './ui';
 import InvoicePrint from './InvoicePrint';
+import { PinApprovalModal } from './PosApproval';
 import DeliveryInfoModal, { EMPTY_DELIVERY, deliveryBody, normalizeDelivery } from './PosDeliveryForm';
 import DeliveryNotePrint from './DeliveryNotePrint';
 
@@ -189,7 +190,8 @@ export function SaveAsOrderModal({ open, onClose, tab, customer, totals, onSaved
 
   const total = totals?.total ?? 0;
 
-  const submit = async () => {
+  const [pinAsk, setPinAsk] = useState(null);
+  const submit = async (approvalToken) => {
     if (!tab?.cart?.length) return toast('Giỏ hàng đang trống', 'bad');
     setBusy(true);
     try {
@@ -223,18 +225,28 @@ export function SaveAsOrderModal({ open, onClose, tab, customer, totals, onSaved
         deposit: Number(deposit) || 0,
         account_id: accountId || null,
         note: note || null,
+        approval_token: approvalToken || undefined,
       });
       toast(`Đã lập đơn đặt hàng ${res.code}`, 'ok', 6000);
       onSaved?.(res);
       onClose();
     } catch (e) {
-      toast(e.message, 'bad', 7000);
+      if (e.needsApproval) setPinAsk(e.message);
+      else toast(e.message, 'bad', 7000);
     } finally {
       setBusy(false);
     }
   };
 
   return (
+    <>
+      <PinApprovalModal
+        open={!!pinAsk}
+        reason="giảm giá vượt hạn mức"
+        detail={pinAsk}
+        onClose={() => setPinAsk(null)}
+        onApproved={(res) => { setPinAsk(null); submit(res.token); }}
+      />
     <Modal
       open={open}
       onClose={onClose}
@@ -243,7 +255,7 @@ export function SaveAsOrderModal({ open, onClose, tab, customer, totals, onSaved
       footer={
         <>
           <Button onClick={onClose}>Huỷ</Button>
-          <Button variant="primary" icon={ClipboardList} onClick={submit} loading={busy}>
+          <Button variant="primary" icon={ClipboardList} onClick={() => submit()} loading={busy}>
             Lập đơn đặt hàng
           </Button>
         </>
@@ -317,6 +329,7 @@ export function SaveAsOrderModal({ open, onClose, tab, customer, totals, onSaved
         </Field>
       </div>
     </Modal>
+    </>
   );
 }
 

@@ -421,7 +421,7 @@ export function DebtPayModal({ partner, kind, accounts, onClose, onDone }) {
           <Field label={isCustomer ? 'Nộp vào quỹ' : 'Chi từ quỹ'} htmlFor="dp-acc">
             <Select id="dp-acc" value={accountId} onChange={(e) => setAccountId(Number(e.target.value))}>
               {accounts?.map((a) => (
-                <option key={a.id} value={a.id}>{a.name} — số dư {money(a.balance)}</option>
+                <option key={a.id} value={a.id}>{a.name}{a.balance === undefined ? '' : ` — số dư ${money(a.balance)}`}</option>
               ))}
             </Select>
           </Field>

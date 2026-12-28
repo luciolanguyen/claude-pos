@@ -9,7 +9,7 @@
    phiếu ghi đích danh một khách thì chỉ khách đó dùng.
    ==================================================================== */
 import crypto from 'node:crypto';
-import { get, run, getSettings } from './db.js';
+import { all, get, run, getSettings } from './db.js';
 
 /* Bỏ chữ dễ nhìn nhầm (0/O, 1/I/L) — mã đọc qua điện thoại hay chép tay */
 const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -51,6 +51,18 @@ export function createVoucher({
            'active', ?, ?)`,
   [code, customerId, value, value, sourceType, sourceId, sourceCode, userId, note]);
   return get('SELECT * FROM vouchers WHERE id = ?', [Number(info.lastInsertRowid)]);
+}
+
+/** Huỷ hoá đơn: trả lại vào phiếu đúng số đã trừ. Trả về tổng tiền đã trả lại phiếu. */
+export function restoreVouchersOf(saleId) {
+  let total = 0;
+  for (const u of all('SELECT * FROM voucher_uses WHERE sale_id = ?', [saleId])) {
+    run("UPDATE vouchers SET balance = balance + ?, status = CASE WHEN status = 'void' THEN status ELSE 'active' END WHERE id = ?",
+      [u.amount, u.voucher_id]);
+    run('DELETE FROM voucher_uses WHERE id = ?', [u.id]);
+    total += u.amount;
+  }
+  return total;
 }
 
 /** Tra phiếu theo mã, kèm lý do không dùng được (nếu có). */

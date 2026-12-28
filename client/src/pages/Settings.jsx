@@ -16,6 +16,7 @@ import {
   Button, IconButton, Input, Select, Textarea, Field, Modal, Spinner, Empty,
   Badge, Confirm, Tabs, MoneyInput,
 } from '../components/ui';
+import BackupCard from '../components/BackupCard';
 import { PageHeader, Page } from '../components/Layout';
 import { ThemePicker } from '../components/ThemeControls';
 import { CategorySelect } from '../components/CategoryTree';
@@ -810,6 +811,12 @@ function PhoneSaleCard() {
               className="inline-flex items-center gap-1 text-[13px] text-accent font-semibold mt-1 hover:underline">
               Xem trước trang hướng dẫn <ExternalLink size={12} aria-hidden="true" />
             </a>
+          </div>
+          {/* App Android (16/11/2026): trang hướng dẫn có nút tải app; app chỉ cần
+              hai con số này, tự nhận chứng chỉ của tiệm */}
+          <div className="text-[13px] sm:col-span-2">
+            <div className="text-2xs text-muted-ink">App Android Thạnh Hoà POS: gõ vào app</div>
+            <div>Địa chỉ máy chủ <b className="font-mono">{lan.ip}</b> · cổng <b className="font-mono">{port}</b></div>
           </div>
           <div className="text-[13px]">
             <div className="text-2xs text-muted-ink">Địa chỉ bảo mật sau khi cài</div>
@@ -2071,6 +2078,8 @@ function DataTab() {
         </div>
       </div>
 
+      <BackupCard />
+
       {info && (
         <div className="card p-4">
           <h2 className="font-bold text-sm mb-3">Tình trạng cơ sở dữ liệu</h2>
@@ -2153,7 +2162,9 @@ function DataTab() {
               Giữ lại: <b>tài khoản đăng nhập</b> và <b>thông tin cửa hàng</b>. Phần mềm sẽ dựng
               lại kho mặc định, bảng giá lẻ và quỹ tiền mặt để chạy được ngay.
               <br /><br />
-              <span className="font-semibold text-danger">Không có cách nào lấy lại.</span>
+              Dữ liệu được tự sao lưu trên máy chủ trước khi xoá, còn{' '}
+              <span className="font-semibold text-danger">ảnh chụp thì không có cách nào lấy lại.</span>
+              {' '}Giao máy cho tiệm khác thì xoá luôn thư mục sao lưu.
             </div>
           </div>
 

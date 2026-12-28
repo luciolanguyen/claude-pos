@@ -9,6 +9,22 @@
    nhập cũng gọi được; đường dẫn không có trong bảng cũng vậy.
    ==================================================================== */
 
+/**
+ * Mở cho cả người CHƯA đăng nhập: đúng những gì màn hình đăng nhập cần. /users và
+ * /settings trả bản rút gọn khi chưa đăng nhập (routes/system.js); ảnh hàng hoá thì
+ * thẻ <img> không gửi được mã đăng nhập.
+ */
+const PUBLIC = [
+  ['POST', /^\/login$/],
+  ['GET',  /^\/users$/],
+  ['GET',  /^\/settings$/],
+  ['GET',  /^\/product-image\//],
+];
+export const isPublic = (method, urlPath) => {
+  const p = urlPath.replace(/\/+$/, '') || '/';
+  return PUBLIC.some(([m, re]) => m === method && re.test(p));
+};
+
 /** [phương thức, biểu thức đường dẫn, quyền cần có hoặc null] */
 export const ACCESS_RULES = [
   /* --- Danh mục nền: máy khách nạp lúc mở phần mềm, ai cũng cần --- */
@@ -17,7 +33,8 @@ export const ACCESS_RULES = [
   ['GET',  /^\/categories/,               null],
   ['GET',  /^\/cash\/accounts/,           null],
   ['GET',  /^\/settings/,                 null],
-  ['GET',  /^\/system-info/,              null],
+  /* Số chứng từ, đường dẫn file dữ liệu: chỉ người quản thiết lập */
+  ['GET',  /^\/system-info/,              'settings.manage'],
   ['GET',  /^\/carriers/,                 null],
   ['GET',  /^\/users$/,                   null],   // màn hình đăng nhập cần
   /* Ảnh hàng hoá và danh sách hàng ghim đầu lưới: màn hình bán hàng cần,
@@ -200,7 +217,7 @@ export const ACCESS_RULES = [
   ['*',    /^\/price-lists/,              'settings.manage'],
   ['*',    /^\/warehouses/,               'settings.manage'],
   ['*',    /^\/carriers/,                 'settings.manage'],
-  ['GET',  /^\/backup/,                   'settings.manage'],
+  ['*',    /^\/backup/,                   'settings.manage'],
   ['POST', /^\/restore/,                  'settings.manage'],
   ['POST', /^\/clear-transactions/,       'settings.manage'],
   ['POST', /^\/reset-all/,                'settings.manage'],

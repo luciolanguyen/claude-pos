@@ -3,6 +3,7 @@
  *   node server/seed.js          -> chỉ nạp khi CSDL còn trống
  *   node server/seed.js --reset  -> xoá sạch rồi nạp lại
  */
+import { hashSecret } from './passwords.js';
 import { db, all, get, run, tx, setSetting, nextCode, moveStock, addCashTx } from './db.js';
 
 const RESET = process.argv.includes('--reset');
@@ -102,7 +103,8 @@ tx(() => {
     ['tho', '1234', 'Võ Văn Sang', 'technician', '0907111222'],
   ];
   for (const u of users) {
-    run('INSERT INTO users(username, password, full_name, role, phone) VALUES(?,?,?,?,?)', u);
+    run('INSERT INTO users(username, password, full_name, role, phone) VALUES(?,?,?,?,?)',
+      [u[0], hashSecret(u[1]), ...u.slice(2)]);
   }
 
   /* ---------------------------- Nhóm hàng --------------------------- */

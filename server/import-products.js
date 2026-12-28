@@ -230,6 +230,7 @@ export function validateImport(rows, { mode = 'create' } = {}) {
   }
 
   const seenSku = new Map();
+  const seenProduct = new Map();
   const seenBarcode = new Map();
   const seenName = new Map();
   /* Độ dài mã vạch toàn số hay gặp nhất trong file — để nhận ra dòng bị cắt số 0 */
@@ -240,11 +241,11 @@ export function validateImport(rows, { mode = 'create' } = {}) {
   }
   const commonLen = [...digitLens.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || 0;
 
-  const summary = { total: 0, create: 0, update: 0, skip: 0, opening_ignored: 0 };
+  const summary = { total: 0, create: 0, update: 0, skip: 0, opening_ignored: 0, cost_ignored: 0 };
 
   /* Bảng tra dựng MỘT lần: dò từng dòng bằng câu truy vấn quét cả bảng hàng
      hoá thì file 500 dòng × 5.000 mặt hàng là đứng máy chủ vài giây. */
-  const products = all('SELECT id, name, sku, barcode FROM products');
+  const products = all('SELECT id, name, sku, barcode, base_unit FROM products');
   const bySku = new Map(products.map((x) => [x.sku.toLowerCase(), x]));
   const byName = new Map();
   for (const x of products) {
@@ -333,10 +334,6 @@ export function validateImport(rows, { mode = 'create' } = {}) {
     } else if (bigUnit && !Number.isInteger(numbers.big_factor)) {
       fail(`Hệ số quy đổi của "${bigUnit}" phải là số nguyên`, 'Ví dụ 12, 50, 100 — không nhận số lẻ.', { field: 'big_factor' });
     }
-    if (bigUnit && vnFold(bigUnit) === vnFold(text(raw.base_unit) || 'Cái')) {
-      fail(`Đơn vị lớn "${bigUnit}" trùng tên đơn vị cơ bản`, 'Đặt tên khác cho đơn vị lớn.', { field: 'big_unit' });
-    }
-
     /* ---- Mã vạch (D4, D9, T-37, T-38, T-39) ---- */
     const barcode = text(raw.barcode);
     let existing = null;
@@ -350,6 +347,17 @@ export function validateImport(rows, { mode = 'create' } = {}) {
           'Ghi mã hàng để biết cập nhật mặt hàng nào.', { field: 'sku' });
       } else if (same.length > 1) existing = same[0];
     }
+
+    /* So với đơn vị cơ bản THẬT của món: món tính theo Mét mà file ghi đơn vị lớn "Mét" thì
+       ghi vào là hỏng hệ số của chính đơn vị cơ bản, tồn và giá sai theo */
+    const baseName = text(raw.base_unit) || (existing && mode === 'update' ? existing.base_unit : '') || 'Cái';
+    if (bigUnit && vnFold(bigUnit) === vnFold(baseName)) {
+      fail(`Đơn vị lớn "${bigUnit}" trùng tên đơn vị cơ bản`, 'Đặt tên khác cho đơn vị lớn.', { field: 'big_unit' });
+    }
+    if (existing && seenProduct.has(existing.id)) {
+      fail(`Cùng là mặt hàng ${existing.sku} với dòng ${seenProduct.get(existing.id)}`, 'Mỗi mặt hàng chỉ ghi một dòng.', { field: 'sku' });
+    } else if (existing) seenProduct.set(existing.id, line);
+    if (existing && mode === 'update' && numbers.cost_price !== undefined) summary.cost_ignored += 1;
 
     if (barcode && SCIENTIFIC.test(barcode)) {
       fail(`Mã vạch "${barcode}" đã bị Excel đổi sang dạng khoa học`,
@@ -397,6 +405,9 @@ export function validateImport(rows, { mode = 'create' } = {}) {
     plan.push({ raw, line, name, sku, barcode, categoryId, numbers, bigUnit, existingId: existing?.id || null, action });
   });
 
+  if (summary.cost_ignored) {
+    warn(null, '', `Cột giá vốn không áp dụng cho ${summary.cost_ignored} mặt hàng đã có — giá vốn đi theo phiếu nhập, muốn sửa thì sửa trong thẻ hàng hoá.`);
+  }
   if (!summary.total) err(0, '', 'File không có dòng dữ liệu nào', 'Kiểm tra lại file, hoặc dòng tiêu đề có nằm đúng ở trên cùng không.');
   return { plan, errors, warnings, summary };
 }
@@ -499,7 +510,9 @@ export function writeImport(plan, { warehouseId }) {
     /* ---- Đơn vị lớn: thêm hoặc sửa đúng đơn vị đó, KHÔNG đụng các đơn vị khác ---- */
     if (it.bigUnit) {
       const factor = nb.big_factor;
-      const found = get('SELECT id, factor FROM product_units WHERE product_id = ? AND unit_name = ?', [productId, it.bigUnit]);
+      /* "thùng" và "Thùng" là một đơn vị, không đẻ ra hai */
+      const found = all('SELECT id, factor, unit_name FROM product_units WHERE product_id = ? AND id <> ?', [productId, base.id])
+        .find((u) => vnFold(u.unit_name) === vnFold(it.bigUnit));
       let bigId = found?.id;
       if (found) {
         run('UPDATE product_units SET factor = ?, active = 1 WHERE id = ?', [factor, found.id]);

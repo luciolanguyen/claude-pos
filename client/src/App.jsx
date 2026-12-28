@@ -43,7 +43,7 @@ function Login() {
     setErr('');
     try {
       const u = await api.post('/login', { username, password });
-      login(u);
+      await login(u);
       toast(`Xin chào ${u.full_name}`, 'ok');
     } catch (e2) {
       setErr(e2.message);

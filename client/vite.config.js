@@ -25,7 +25,9 @@ export default defineConfig({
     chunkSizeWarningLimit: 700,
   },
   server: {
-    host: true,          // cho các máy khác trong tiệm truy cập khi chạy dev
+    /* Chỉ máy này mở được. Máy chủ phát triển của Vite đọc được mã nguồn và từng có
+       lỗ hổng lộ file, không để hở ra cả mạng. Cần thử từ máy khác: VITE_LAN=1 npm run dev */
+    host: process.env.VITE_LAN === '1' ? true : 'localhost',
     port: 5174,
     proxy: {
       '/api': { target: 'http://localhost:5175', changeOrigin: true },

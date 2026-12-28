@@ -3,7 +3,7 @@ import { purchaseMath } from '../../client/src/lib/purchaseMath.js';
 import {
   all, get, run, tx, nextCode, moveStock, updateAvgCost, reverseAvgCost, overwriteCost,
   addCashTx, defaultCashAccount, supplierDebt, costOf, pageParams, resolveUnitId,
-  searchWhere, revalueCost } from '../db.js';
+  searchWhere, revalueCost, reverseCashOf, stockShortage } from '../db.js';
 import { can } from '../guard.js';
 
 const r = Router();
@@ -515,17 +515,20 @@ r.post('/purchases/:id/cancel', (req, res) => {
   if (p.status === 'cancelled') return res.status(400).json({ error: 'Phiếu này đã bị huỷ' });
 
   const items = all('SELECT * FROM purchase_items WHERE purchase_id = ?', [p.id]);
+  /* Đã trả NCC một phần thì kho và tiền phần đó đã chạy — huỷ cả phiếu là trừ hai lần */
+  const ret = get("SELECT GROUP_CONCAT(code, ', ') AS codes FROM purchase_returns WHERE purchase_id = ?", [p.id]).codes;
+  if (ret) {
+    return res.status(400).json({
+      error: `Phiếu nhập đã có phiếu trả hàng NCC (${ret}) nên không huỷ được. Trả nốt thì lập thêm phiếu trả hàng NCC.`,
+      code: 'HAS_RETURN',
+    });
+  }
   // Không cho huỷ nếu sẽ làm tồn kho âm
-  for (const it of items) {
-    const qtyBase = it.qty * it.factor;
-    const st = get('SELECT qty FROM stock WHERE product_id = ? AND warehouse_id = ?',
-      [it.product_id, p.warehouse_id]);
-    const trackable = get('SELECT track_stock, name FROM products WHERE id = ?', [it.product_id]);
-    if (trackable?.track_stock && (st?.qty ?? 0) < qtyBase) {
-      return res.status(400).json({
-        error: `Không thể huỷ: "${trackable.name}" chỉ còn ${st?.qty ?? 0} trong kho, cần trả lại ${qtyBase}. Hàng đã bán ra rồi.`,
-      });
-    }
+  const short = stockShortage(items.map((it) => ({ productId: it.product_id, qty: it.qty * it.factor })), p.warehouse_id);
+  if (short) {
+    return res.status(400).json({
+      error: `Không thể huỷ: "${short.name}" chỉ còn ${short.have} trong kho, cần trả lại ${short.need}. Hàng đã bán ra rồi.`,
+    });
   }
 
   tx(() => {
@@ -535,19 +538,19 @@ r.post('/purchases/:id/cancel', (req, res) => {
         qtyChange: -(it.qty * it.factor), unitCost: costOf(it.product_id),
         refType: 'purchase', refId: p.id, refCode: p.code, note: `Huỷ phiếu nhập ${p.code}`,
       });
-    }
-    if (p.paid > 0) {
-      const accountId = defaultCashAccount();
-      const sup = p.supplier_id ? get('SELECT name FROM suppliers WHERE id = ?', [p.supplier_id]) : null;
-      if (accountId) {
-        addCashTx({
-          accountId, direction: 'in', amount: p.paid, category: 'purchase',
-          partnerType: 'supplier', partnerId: p.supplier_id, partnerName: sup?.name,
-          refType: 'purchase', refId: p.id, refCode: p.code,
-          note: `Hoàn tiền do huỷ phiếu nhập ${p.code}`,
-        });
+      /* Rút lô này ra khỏi giá vốn bình quân. Dòng "ghi đè giá vốn" thì con số
+         cũ không còn giữ — người dùng đã tự chốt, để nguyên. */
+      if (!it.overwrite_cost) {
+        const base = it.qty * it.factor;
+        reverseAvgCost(it.product_id, base, it.cost_unit ?? Math.round(it.amount / (base || 1)));
       }
     }
+    const sup = p.supplier_id ? get('SELECT name FROM suppliers WHERE id = ?', [p.supplier_id]) : null;
+    reverseCashOf({
+      refType: 'purchase', refId: p.id, refCode: p.code, category: 'purchase', userId: req.user?.id || null,
+      partnerType: 'supplier', partnerId: p.supplier_id, partnerName: sup?.name,
+      note: `Hoàn tiền do huỷ phiếu nhập ${p.code}`,
+    });
     run("UPDATE purchases SET status = 'cancelled', paid = 0 WHERE id = ?", [p.id]);
   });
   res.json({ ok: true });
@@ -783,15 +786,11 @@ r.post('/purchase-returns', (req, res) => {
     }
 
     // Kiểm tra tồn trước khi trả — chỉ hàng chuẩn, hàng giao sai không có trong kho
-    for (const it of items) {
-      const qtyBase = Number(it.qty) * (Number(it.factor) || 1);
-      const p = get('SELECT track_stock, name FROM products WHERE id = ?', [it.product_id]);
-      if (!p?.track_stock) continue;
-      const st = get('SELECT qty FROM stock WHERE product_id = ? AND warehouse_id = ?',
-        [it.product_id, warehouseId]);
-      if ((st?.qty ?? 0) < qtyBase) {
-        throw badRequest(`"${p.name}" chỉ còn ${st?.qty ?? 0} trong kho, không đủ để trả ${qtyBase}.`, 'INSUFFICIENT_STOCK');
-      }
+    const short = stockShortage(items.map((it) => ({
+      productId: it.product_id, qty: Number(it.qty) * (Number(it.factor) || 1),
+    })), warehouseId);
+    if (short) {
+      throw badRequest(`"${short.name}" chỉ còn ${short.have} trong kho, không đủ để trả ${short.need}.`, 'INSUFFICIENT_STOCK');
     }
 
     const result = tx(() => {

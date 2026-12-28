@@ -38,6 +38,15 @@ r.get('/requisitions', (req, res) => {
     where.push(c.sql);
     params.push(...c.params);
   }
+  /* Lọc theo chặng ngay trong câu truy vấn — lọc sau khi đã cắt trang thì trang nào
+     cũng thiếu dòng mà tổng số phiếu lại sai */
+  const wantState = String(req.query.split_state || '');
+  if (SPLIT_STATES[wantState]) {
+    const buy = '(SELECT COUNT(*) FROM requisition_items i WHERE i.requisition_id = rq.id AND i.buy_qty > 0)';
+    const done = '(SELECT COUNT(*) FROM requisition_items i WHERE i.requisition_id = rq.id AND i.buy_qty > 0 AND i.split_at IS NOT NULL)';
+    where.push(wantState === 'none' ? `${done} = 0`
+      : wantState === 'all' ? `(${done} > 0 AND ${done} >= ${buy})` : `(${done} > 0 AND ${done} < ${buy})`);
+  }
   const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
   const { page, size, offset } = pageParams(req.query, 20);
 
@@ -69,10 +78,8 @@ r.get('/requisitions', (req, res) => {
       : x.split_count >= x.buy_count ? 'all' : 'partial';
     x.split_state_label = SPLIT_STATES[x.split_state];
   }
-  const wantState = String(req.query.split_state || '');
-  const out = SPLIT_STATES[wantState] ? rows.filter((x) => x.split_state === wantState) : rows;
 
-  res.json({ rows: out, total, page, page_size: size });
+  res.json({ rows, total, page, page_size: size });
 });
 
 /** Số phiếu còn đang mở — cho cái chuông trên thanh đầu. */
@@ -271,10 +278,10 @@ r.post('/requisitions', (req, res) => {
           ? null : Number(it.actual_qty);
         const line = run(`
           INSERT INTO requisition_items(requisition_id, product_id, name_snapshot, unit_name,
-                                        system_qty, actual_qty, buy_qty, note)
-          VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+                                        system_qty, actual_qty, counted_system_qty, buy_qty, note)
+          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [id, it.product_id, it.name_snapshot || p.name, it.unit_name || p.base_unit,
-            sys, Number.isNaN(actual) ? null : actual,
+            sys, Number.isNaN(actual) ? null : actual, sys,
             Number(it.buy_qty) || 0, it.note || null]);
         const itemId = Number(line.lastInsertRowid);
 
@@ -321,8 +328,14 @@ r.put('/requisitions/:id/items/:itemId', (req, res) => {
         const x = Number(v);
         return Number.isNaN(x) ? old : x;
       };
+      const counted = num(b.actual_qty, it.actual_qty);
+      if (counted !== it.actual_qty) {
+        run(`UPDATE requisition_items SET counted_system_qty = COALESCE((SELECT qty FROM stock
+               WHERE product_id = ? AND warehouse_id = (SELECT warehouse_id FROM requisitions WHERE id = ?)), 0)
+             WHERE id = ?`, [it.product_id, it.requisition_id, it.id]);
+      }
       run(`UPDATE requisition_items SET actual_qty = ?, buy_qty = ?, note = ? WHERE id = ?`,
-        [num(b.actual_qty, it.actual_qty),
+        [counted,
           Math.max(0, num(b.buy_qty, it.buy_qty) ?? 0),
           b.note === undefined ? it.note : (b.note || null),
           it.id]);
@@ -339,13 +352,13 @@ r.put('/requisitions/:id/items/:itemId', (req, res) => {
       }
 
       if (Array.isArray(b.supplier_ids)) {
-        /* Giữ lại báo giá đã gõ cho những mối vẫn còn được chọn */
-        const keep = new Map(all(`SELECT supplier_id, quote_price FROM requisition_item_suppliers
-                                  WHERE item_id = ?`, [it.id]).map((x) => [x.supplier_id, x.quote_price]));
+        /* Giữ lại báo giá và số chia đã gõ cho những mối vẫn còn được chọn */
+        const keep = new Map(all(`SELECT supplier_id, quote_price, buy_qty FROM requisition_item_suppliers
+                                  WHERE item_id = ?`, [it.id]).map((x) => [x.supplier_id, x]));
         run('DELETE FROM requisition_item_suppliers WHERE item_id = ?', [it.id]);
         for (const sid of [...new Set(b.supplier_ids.map(Number).filter(Boolean))]) {
-          run(`INSERT OR IGNORE INTO requisition_item_suppliers(item_id, supplier_id, quote_price)
-               VALUES(?, ?, ?)`, [it.id, sid, keep.get(sid) ?? null]);
+          run(`INSERT OR IGNORE INTO requisition_item_suppliers(item_id, supplier_id, quote_price, buy_qty)
+               VALUES(?, ?, ?, ?)`, [it.id, sid, keep.get(sid)?.quote_price ?? null, keep.get(sid)?.buy_qty || 0]);
         }
       }
       /* Gõ báo giá mới cho một mối: { supplier_id, quote_price }.
@@ -465,13 +478,16 @@ r.post('/requisitions/merge', (req, res) => {
           if (cur) {
             cur.buy_qty += Number(it.buy_qty) || 0;
             /* Số đếm thật: lần đếm SAU đè lên lần trước, vì đó là số mới nhất */
-            if (it.actual_qty !== null && it.actual_qty !== undefined) cur.actual_qty = it.actual_qty;
+            if (it.actual_qty !== null && it.actual_qty !== undefined) {
+              cur.actual_qty = it.actual_qty;
+              cur.counted = it.counted_system_qty;
+            }
             cur.notes.push(...(it.note ? [it.note] : []));
             for (const s of chosen) cur.chosen.add(s);
           } else {
             byProduct.set(it.product_id, {
               product_id: it.product_id, name: it.name_snapshot, unit_name: it.unit_name,
-              system_qty: it.system_qty, actual_qty: it.actual_qty,
+              system_qty: it.system_qty, actual_qty: it.actual_qty, counted: it.counted_system_qty,
               buy_qty: Number(it.buy_qty) || 0,
               notes: it.note ? [it.note] : [], chosen: new Set(chosen),
             });
@@ -483,9 +499,9 @@ r.post('/requisitions/merge', (req, res) => {
       for (const x of byProduct.values()) {
         const line = run(`
           INSERT INTO requisition_items(requisition_id, product_id, name_snapshot, unit_name,
-                                        system_qty, actual_qty, buy_qty, note)
-          VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-          [newId, x.product_id, x.name, x.unit_name, x.system_qty, x.actual_qty, x.buy_qty,
+                                        system_qty, actual_qty, counted_system_qty, buy_qty, note)
+          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [newId, x.product_id, x.name, x.unit_name, x.system_qty, x.actual_qty, x.counted ?? null, x.buy_qty,
             x.notes.length ? [...new Set(x.notes)].join(' · ') : null]);
         const itemId = Number(line.lastInsertRowid);
         for (const sid of x.chosen) {
@@ -565,7 +581,8 @@ r.post('/requisitions/:id/adjust', (req, res) => {
         const cur = get(`SELECT COALESCE(SUM(qty), 0) AS q FROM stock
                          WHERE product_id = ? AND warehouse_id = ?`,
           [it.product_id, rq.warehouse_id]).q;
-        const diff = Number(it.actual_qty) - cur;
+        /* Chênh lệch tính tại lúc ĐẾM — xem chú thích ở phiếu kiểm kê (inventory.js) */
+        const diff = Math.round((Number(it.actual_qty) - (it.counted_system_qty ?? cur)) * 1e6) / 1e6;
         if (diff === 0) {
           run('UPDATE requisition_items SET adjusted = 1 WHERE id = ?', [it.id]);
           done.push({ id: it.id, name: it.name_snapshot, diff: 0 });
@@ -579,11 +596,12 @@ r.post('/requisitions/:id/adjust', (req, res) => {
           refType: 'requisition',
           refId: id,
           refCode: rq.code,
-          note: `Cân bằng theo phiếu báo hết hàng ${rq.code}: máy ${cur} → đếm thật ${it.actual_qty}`,
+          note: `Cân bằng theo phiếu báo hết hàng ${rq.code}: máy ${it.counted_system_qty ?? cur} → đếm thật ${it.actual_qty}`,
         });
-        run('UPDATE requisition_items SET adjusted = 1, adjust_move_id = ? WHERE id = ?',
+        /* Đã cân bằng thì mốc đếm bằng số đếm — bấm lại lần nữa không chỉnh thêm */
+        run('UPDATE requisition_items SET adjusted = 1, adjust_move_id = ?, counted_system_qty = actual_qty WHERE id = ?',
           [move?.moveId || null, it.id]);
-        done.push({ id: it.id, name: it.name_snapshot, from: cur, to: Number(it.actual_qty), diff });
+        done.push({ id: it.id, name: it.name_snapshot, from: cur, to: cur + diff, diff });
       }
       run("UPDATE requisitions SET adjusted_at = datetime('now','localtime') WHERE id = ?", [id]);
       return { ok: true, adjusted: done, skipped, requisition: detail(id) };
@@ -679,8 +697,13 @@ r.post('/requisitions/:id/split', (req, res) => {
                              ORDER BY factor`, [it.product_id]);
           /* Nhảy sẵn ĐƠN VỊ MUA CHÍNH của mặt hàng (tài liệu 13, mục 1.3) */
           const buyId = get('SELECT buy_unit_id FROM products WHERE id = ?', [it.product_id])?.buy_unit_id;
-          const buyUnit = units.find((u) => u.id === buyId)
-            || units.find((u) => u.factor === 1) || units[0] || null;
+          const baseUnit = units.find((u) => u.factor === 1) || null;
+          let buyUnit = units.find((u) => u.id === buyId) || baseUnit || units[0] || null;
+          /* Số dự mua trên phiếu tính theo ĐƠN VỊ CƠ BẢN: báo 200 cái mà đơn vị mua là
+             thùng 100 thì đặt 2 thùng, không phải 200 thùng. Không chia chẵn thì giữ
+             đơn vị cơ bản cho đúng số đã báo. */
+          const packs = Number(it.buy_qty) / (buyUnit?.factor || 1);
+          if (Math.abs(packs - Math.round(packs)) > 1e-6 && baseUnit) buyUnit = baseUnit;
           const factor = buyUnit?.factor || 1;
           /* Giá báo tính theo đơn vị cơ bản; nhảy sang đơn vị lớn thì nhân lên */
           const price = Math.round(inj.price * factor);
@@ -697,7 +720,7 @@ r.post('/requisitions/:id/split', (req, res) => {
             factor,
             current_stock: it.stock_now,
             discount: 0,
-            qty: Number(it.buy_qty),
+            qty: Math.round((Number(it.buy_qty) / factor) * 1e6) / 1e6,
             price,
             list_price: price,
             price_source: inj.source,

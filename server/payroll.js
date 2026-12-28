@@ -1250,10 +1250,12 @@ export function decideAward(empId, b, user) {
 export function tetStatus(emp, year) {
   const y = Math.round(Number(year)) || solarToLunar(today()).year;
   const r = lunarYearRange(y);
-  /* Đã thưởng Tết năm này chưa — nhận ra bằng dấu ref_type trên dòng thưởng */
+  /* Đã thưởng Tết năm này chưa: ref_id giữ NĂM được thưởng. Dò theo ngày chi thì thưởng
+     bù sau Tết cho năm cũ sẽ không nhận ra, bấm lần nữa là chi hai lần. */
   const given = get(`SELECT id, amount, ts, reason FROM payroll_entries
                      WHERE employee_id = ? AND type = 'bonus' AND ref_type = 'tet'
-                       AND work_date BETWEEN ? AND ? LIMIT 1`, [emp.id, r.from, r.to]);
+                       AND (ref_id = ? OR (ref_id IS NULL AND work_date BETWEEN ? AND ?)) LIMIT 1`,
+  [emp.id, y, r.from, r.to]);
   /* Số tháng làm trong năm Âm đó, làm tròn tới nửa tháng cho dễ nói chuyện.
      Tính tới HẾT NĂM chứ không tới hôm nay: thưởng Tết xét vào tháng Chạp, người
      làm cả năm phải được trọn một tháng lương — cắt theo ngày hôm xét thì ai cũng
@@ -1286,7 +1288,7 @@ export function decideTet(empId, b, user) {
       || `Thưởng Tết (lương tháng 13) năm ${st.year}`
         + (st.full_year ? '' : ` — làm ${st.worked_months} tháng`);
     const entry = addBonus(emp.id, { amount, reason, merged: b.merged, account_id: b.account_id }, user,
-      { ref_type: 'tet' });
+      { ref_type: 'tet', ref_id: st.year });
     logActivity(user, 'create', 'payroll_tet', entry.id,
       `Thưởng Tết năm ${st.year} — ${emp.full_name}: ${amount.toLocaleString('vi-VN')} đ`);
     return { ...tetStatus(emp, st.year), entry };

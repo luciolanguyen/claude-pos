@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo } from 'react';
 import { barcodeSvg } from '../lib/barcode';
+import { useApp } from '../lib/store';
 import { Printer, X, Check } from 'lucide-react';
 import { money, n, qty as fq, datetime, date, readMoney, PAYMENT_LABEL } from '../lib/format';
 import { Button, Modal } from './ui';
@@ -68,7 +69,11 @@ export default function InvoicePrint({ sale, store, invoice = {}, onClose, defau
   const k80Width = Number(invoice.k80_width) || 72;
   /* Mấy công tắc này trước đây chỉ nằm trong Thiết lập chứ không ai đọc tới, nên
      bật tắt chẳng thấy gì đổi. Giờ đọc thật (yêu cầu 28/09, mục I.4). */
-  const [showCost, setShowCost] = useState(invoice.show_cost === true);
+  /* Không được xem giá vốn thì máy chủ đã cắt số — hiện ô này chỉ in ra toàn số 0 */
+  const { can } = useApp();
+  const seeCost = can('cost.view');
+  const [wantCost, setShowCost] = useState(invoice.show_cost === true);
+  const showCost = seeCost && wantCost;
   /* Nợ cũ (trước hoá đơn này) và nợ mới (sau hoá đơn này) — máy chủ chụp lại lúc
      bán nên in lại tờ cũ vẫn ra đúng con số hôm đó. Khách lẻ thì không có. */
   const debt = {
@@ -153,6 +158,7 @@ export default function InvoicePrint({ sale, store, invoice = {}, onClose, defau
             </div>
           </div>
 
+          {seeCost && (
           <label className="flex items-center gap-2 text-[13px] cursor-pointer">
             <input
               type="checkbox"
@@ -162,6 +168,7 @@ export default function InvoicePrint({ sale, store, invoice = {}, onClose, defau
             />
             Hiện giá vốn và lãi (chỉ để chủ xem, đừng đưa khách)
           </label>
+          )}
 
           {/* Xem trước */}
           <div>

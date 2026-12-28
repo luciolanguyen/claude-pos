@@ -25,7 +25,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {
   all, get, run, tx, nextCode, moveStock, costOf, searchWhere,
-  addCashTx, defaultCashAccount, WARRANTY_DIR, getSettings, pageParams } from '../db.js';
+  addCashTx, defaultCashAccount, WARRANTY_DIR, getSettings, pageParams, customerDebt, stockShortage } from '../db.js';
 import { isApproverRole, peekApproval, consumeApproval } from '../policy.js';
 import { ensureDefectWarehouse } from './sales.js';
 import { can } from '../guard.js';
@@ -1355,6 +1355,23 @@ r.post('/warranty/:id/deliver', (req, res) => {
           });
         }
       }
+      /* Khách trả chưa đủ: phần thiếu phải vào công nợ, không thì trả máy xong
+         là khoản đó biến mất khỏi sổ. Ghi bằng phiếu điều chỉnh nên sổ nợ, chốt
+         nợ, thu nợ đều thấy mà không phải sửa công thức. */
+      const owe = charge - paid;
+      if (owe > 0) {
+        if (!t.customer_id) {
+          throw httpError(`Khách còn thiếu ${fmt(owe)} đ mà phiếu không gắn hồ sơ khách nên không ghi nợ được. `
+            + 'Thu đủ tiền, miễn giảm phần thiếu, hoặc sửa phiếu chọn khách có hồ sơ.', 'DEBT_NEEDS_CUSTOMER');
+        }
+        const before = customerDebt(t.customer_id);
+        run(`INSERT INTO debt_adjustments(code, partner_type, partner_id, partner_name, debt_before, debt_after,
+                                          amount, reason, user_id)
+             VALUES(?, 'customer', ?, ?, ?, ?, ?, ?, ?)`,
+        [nextCode('debt_adjustments', 'DC'), t.customer_id, partner, before, before + owe, owe,
+          `Còn thiếu tiền ${t.ticket_type === 'repair' ? 'sửa chữa' : 'bảo hành'} phiếu ${t.code}`,
+          req.user?.id || null]);
+      }
       if (refund > 0 && accountId) {
         addCashTx({
           accountId, direction: 'out', amount: refund, category: 'other_out',
@@ -1418,19 +1435,33 @@ r.post('/warranty/:id/cancel', (req, res) => {
   if (t.status === 'delivered') {
     return res.status(400).json({ error: 'Phiếu đã trả khách, không huỷ được.' });
   }
-  const warehouseId = get('SELECT id FROM warehouses WHERE is_default = 1')?.id;
+  /* Đảo mọi biến động kho của phiếu: linh kiện đã trừ, máy mới đã đổi cho khách,
+     máy lỗi đã nhận về — đọc thẳng thẻ kho nên trả đúng kho đã lấy ra */
+  const back = all(`
+    SELECT m.product_id, m.warehouse_id, SUM(m.qty_change) AS net, MAX(m.unit_cost) AS unit_cost
+    FROM stock_moves m WHERE m.ref_type = 'warranty' AND m.ref_id = ?
+    GROUP BY m.product_id, m.warehouse_id`, [t.id]).filter((x) => Math.abs(x.net) > 1e-6);
+  for (const x of back) {
+    const short = x.net > 0 && stockShortage([{ productId: x.product_id, qty: x.net }], x.warehouse_id);
+    if (short) {
+      return res.status(400).json({
+        error: `Không huỷ được: máy lỗi "${short.name}" nhận về theo phiếu này không còn trong kho hàng lỗi.`,
+        code: 'DEFECT_GONE',
+      });
+    }
+  }
 
   tx(() => {
-    for (const p of all('SELECT * FROM warranty_parts WHERE ticket_id = ? AND stock_applied = 1', [t.id])) {
+    for (const x of back) {
       moveStock({
-        productId: p.product_id, warehouseId, qtyChange: p.qty, unitCost: p.unit_cost,
+        productId: x.product_id, warehouseId: x.warehouse_id, qtyChange: -x.net, unitCost: x.unit_cost,
         refType: 'warranty', refId: t.id, refCode: t.code,
-        note: `Huỷ phiếu ${t.code}, hoàn linh kiện`,
+        note: x.net < 0 ? `Huỷ phiếu ${t.code}, hoàn hàng về kho` : `Huỷ phiếu ${t.code}, trả lại máy lỗi cho khách`,
       });
     }
     run('DELETE FROM warranty_parts WHERE ticket_id = ?', [t.id]);
     run('DELETE FROM warranty_custom_parts WHERE ticket_id = ?', [t.id]);
-    run("UPDATE warranty_tickets SET status = 'cancelled', parts_cost = 0, parts_price = 0, custom_parts_price = 0 WHERE id = ?", [t.id]);
+    run("UPDATE warranty_tickets SET status = 'cancelled', parts_cost = 0, parts_price = 0, custom_parts_price = 0, exchange_product_id = NULL WHERE id = ?", [t.id]);
     run('INSERT INTO warranty_logs(ticket_id, status, user_id, note) VALUES(?, ?, ?, ?)',
       [t.id, 'cancelled', req.body?.user_id || null, req.body?.note || 'Huỷ phiếu']);
   });

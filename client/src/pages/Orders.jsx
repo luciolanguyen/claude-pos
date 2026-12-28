@@ -26,6 +26,7 @@ import {
   TotalRow,
 } from '../components/ui';
 import { PageHeader, Page } from '../components/Layout';
+import { PinApprovalModal } from '../components/PosApproval';
 import { themeOf } from '../components/CartPickerModal';
 import { CategorySelect } from '../components/CategoryTree';
 import DeliveryInfoModal, { EMPTY_DELIVERY, deliveryBody, normalizeDelivery } from '../components/PosDeliveryForm';
@@ -357,7 +358,8 @@ function OrderForm({ order, onClose, onSaved }) {
   const setLine = (i, patch) => setLines((ls) => ls.map((l, j) => (j === i ? { ...l, ...patch } : l)));
   const delLine = (i) => setLines((ls) => ls.filter((_, j) => j !== i));
 
-  const save = async () => {
+  const [pinAsk, setPinAsk] = useState(null);
+  const save = async (approvalToken) => {
     if (!lines.length) return toast('Đơn phải có ít nhất 1 mặt hàng', 'bad');
     setBusy(true);
     try {
@@ -375,6 +377,7 @@ function OrderForm({ order, onClose, onSaved }) {
         delivery_address: deliveryAddress || null,
         carrier_id: carrierId || null,
         note: note || null,
+        approval_token: approvalToken || undefined,
       };
       if (editing) {
         await api.put(`/orders/${order.id}`, body);
@@ -391,7 +394,8 @@ function OrderForm({ order, onClose, onSaved }) {
       }
       onClose();
     } catch (e) {
-      toast(e.message, 'bad');
+      if (e.needsApproval) setPinAsk(e.message);
+      else toast(e.message, 'bad');
     } finally {
       setBusy(false);
     }
@@ -401,6 +405,13 @@ function OrderForm({ order, onClose, onSaved }) {
 
   return (
     <>
+      <PinApprovalModal
+        open={!!pinAsk}
+        reason="giảm giá vượt hạn mức"
+        detail={pinAsk}
+        onClose={() => setPinAsk(null)}
+        onApproved={(res) => { setPinAsk(null); save(res.token); }}
+      />
       <Modal
         open
         onClose={onClose}
@@ -410,7 +421,7 @@ function OrderForm({ order, onClose, onSaved }) {
         footer={
           <>
             <Button onClick={onClose}>Đóng</Button>
-            <Button variant="primary" icon={editing ? undefined : Printer} onClick={save} loading={busy}>
+            <Button variant="primary" icon={editing ? undefined : Printer} onClick={() => save()} loading={busy}>
               {editing ? 'Lưu thay đổi' : 'Lập Đơn & In'}
             </Button>
           </>

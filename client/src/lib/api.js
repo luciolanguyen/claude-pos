@@ -31,6 +31,38 @@ export function payrollPhotoUrl(file) {
   return `${BASE}/payroll/photo/${encodeURIComponent(file)}?${q}`;
 }
 
+/* Khoá chống gửi trùng (server/idempotency.js). Mạng rớt giữa chừng thì không biết
+   máy chủ đã lưu chưa: giữ khoá lại 10 phút, gửi lại ĐÚNG nội dung đó thì dùng
+   khoá cũ, máy chủ trả kết quả đã lưu chứ không lập hoá đơn thứ hai. */
+const unsure = new Map();            // đường dẫn + nội dung -> { key, at }
+const UNSURE_MS = 10 * 60 * 1000;
+/* crypto.randomUUID không có khi mở bằng http:// trong mạng nội bộ */
+const newKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, '0')).join('');
+const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+async function send(method, path, init) {
+  if (method !== 'POST') return fetch(BASE + path, init);
+  const id = `${path}\n${init.body || ''}`;
+  for (const [k, v] of unsure) if (Date.now() - v.at > UNSURE_MS) unsure.delete(k);
+  const key = unsure.get(id)?.key || newKey();
+  init.headers = { ...init.headers, 'X-Idempotency-Key': key };
+  for (let i = 0; ; i += 1) {
+    try {
+      const res = await fetch(BASE + path, init);
+      /* Đọc hết thân ở đây: rớt mạng giữa lúc đang nhận cũng là chưa biết kết quả */
+      const text = await res.text();
+      unsure.delete(id);
+      return { ok: res.ok, status: res.status, text: async () => text };
+    } catch {
+      unsure.set(id, { key, at: Date.now() });
+      if (i >= 2) {
+        throw new Error('Mất kết nối tới máy chủ, chưa rõ đã lưu hay chưa. Kiểm tra mạng rồi bấm lại — bấm lại không bị lưu hai lần.');
+      }
+      await wait(700 * (i + 1));
+    }
+  }
+}
+
 async function request(method, path, body) {
   const headers = {};
   if (body) headers['Content-Type'] = 'application/json';
@@ -41,7 +73,7 @@ async function request(method, path, body) {
     if (pt) headers['x-payroll-token'] = pt;
   }
 
-  const res = await fetch(BASE + path, {
+  const res = await send(method, path, {
     method,
     headers: Object.keys(headers).length ? headers : undefined,
     body: body ? JSON.stringify(body) : undefined,

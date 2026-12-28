@@ -137,8 +137,10 @@ export function StockTakes() {
   const doBalance = async () => {
     setBusyAction(true);
     try {
-      await api.post(`/stock-takes/${balancing.id}/balance`);
-      toast(`Đã cân bằng kho theo phiếu ${balancing.code}`, 'ok');
+      const out = await api.post(`/stock-takes/${balancing.id}/balance`);
+      toast(out.skipped?.length
+        ? `Đã cân bằng. Bỏ qua ${out.skipped.length} món đã chỉnh tồn sau khi đếm: ${out.skipped.slice(0, 3).join(', ')}`
+        : `Đã cân bằng kho theo phiếu ${balancing.code}`, 'ok');
       setBalancing(null);
       setDetail(null);
       reload();
@@ -321,8 +323,8 @@ export function StockTakes() {
         confirmText="Cân bằng kho"
         message={balancing && (
           <>
-            Tồn kho trên hệ thống sẽ được sửa lại đúng bằng <b>số lượng thực tế</b> đã đếm
-            trong phiếu <b className="font-mono">{balancing.code}</b>.
+            Phần <b>chênh lệch lúc đếm</b> trong phiếu <b className="font-mono">{balancing.code}</b> sẽ
+            được cộng trừ vào tồn hiện tại. Hàng bán ra hay nhập về sau khi đếm vẫn giữ nguyên.
             <br /><br />
             Mỗi mặt hàng lệch sẽ sinh một bút toán điều chỉnh trong thẻ kho.
             Thao tác này không hoàn tác được.

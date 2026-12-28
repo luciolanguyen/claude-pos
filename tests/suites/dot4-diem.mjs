@@ -15,6 +15,8 @@ export default async function run() {
   const prods = await get('/products?page_size=5');
   const p = prods.rows.find((x) => x.track_stock) || prods.rows[0];
   const unit = (await get(`/products/${p.id}`)).units.find((u) => u.factor === 1);
+  /* Dữ liệu mẫu có tồn ngẫu nhiên — đặt đủ hàng để bài này không hên xui */
+  await post('/stock/adjust', { product_id: p.id, warehouse_id: wh, new_qty: 500 });
   const accounts = await get('/cash/accounts');
   const cash = accounts.find((a) => a.type === 'cash') || accounts[0];
 

@@ -393,7 +393,11 @@ r.get('/reports/inventory', (req, res) => {
   const to = req.query.to || today();
   const rows = all(`
     SELECT p.id, p.sku, p.name, p.base_unit, p.cost_price,
-           COALESCE((SELECT SUM(qty) FROM stock s WHERE s.product_id = p.id), 0) AS closing,
+           /* Tồn cuối kỳ là tồn CUỐI NGÀY "đến", không phải tồn lúc này: lấy tồn hiện
+              có trừ ngược mọi lần nhập xuất sau ngày đó */
+           ROUND(COALESCE((SELECT SUM(qty) FROM stock s WHERE s.product_id = p.id), 0)
+             - COALESCE((SELECT SUM(m.qty_change) FROM stock_moves m
+                         WHERE m.product_id = p.id AND date(m.ts) > date(?)), 0), 6) AS closing,
            COALESCE((SELECT SUM(m.qty_change) FROM stock_moves m
                      WHERE m.product_id = p.id AND m.qty_change > 0
                        AND date(m.ts) BETWEEN date(?) AND date(?)), 0) AS qty_in,
@@ -402,9 +406,9 @@ r.get('/reports/inventory', (req, res) => {
                        AND date(m.ts) BETWEEN date(?) AND date(?)), 0) AS qty_out
     FROM products p
     WHERE p.active = 1 AND p.track_stock = 1
-    ORDER BY p.name`, [from, to, from, to]);
+    ORDER BY p.name`, [to, from, to, from, to]);
   for (const x of rows) {
-    x.opening = x.closing - x.qty_in + x.qty_out;
+    x.opening = Math.round((x.closing - x.qty_in + x.qty_out) * 1e6) / 1e6;
     x.value = Math.round(x.closing * x.cost_price);
   }
   res.json({ from, to, rows, total_value: rows.reduce((a, x) => a + x.value, 0) });
@@ -474,7 +478,7 @@ r.get('/reports/purchase-history', (req, res) => {
     JOIN products pr ON pr.id = pi.product_id
     LEFT JOIN suppliers s ON s.id = p.supplier_id
     WHERE ${where.join(' AND ')}
-    ORDER BY p.ts DESC, p.id DESC LIMIT ${Number(limit)}`, params);
+    ORDER BY p.ts DESC, p.id DESC LIMIT ${Math.min(5000, Math.max(1, Math.round(Number(limit)) || 500))}`, params);
 
   const totals = {
     lines: rows.length,
@@ -538,7 +542,7 @@ r.get('/reports/sale-history', (req, res) => {
     LEFT JOIN customers c ON c.id = s.customer_id
     LEFT JOIN users u ON u.id = s.user_id
     WHERE ${where.join(' AND ')}
-    ORDER BY s.ts DESC, s.id DESC LIMIT ${Number(limit)}`, params);
+    ORDER BY s.ts DESC, s.id DESC LIMIT ${Math.min(5000, Math.max(1, Math.round(Number(limit)) || 500))}`, params);
 
   const totals = {
     lines: rows.length,

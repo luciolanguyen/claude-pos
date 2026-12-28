@@ -2,14 +2,15 @@ import { Router } from 'express';
 import {
   all, get, run, tx, nextCode, moveStock, costOf, resolveUnitId, searchWhere,
   addCashTx, defaultCashAccount, customerDebt, getSettings, pageParams, partUntil,
-  logActivity } from '../db.js';
+  logActivity, reverseCashOf, stockShortage } from '../db.js';
 import {
   posPolicy, isApproverRole, peekApproval, consumeApproval, discountExposure, listPriceOf,
   maxDebtDaysFor,
 } from '../policy.js';
 import { roleCan } from '../permissions.js';
 import { debtBreakdown, overdueInvoices } from '../debt.js';
-import { createVoucher, lookupVoucher, redeemVoucher } from '../vouchers.js';
+import { undoDelivery } from './orders.js';
+import { createVoucher, lookupVoucher, redeemVoucher, restoreVouchersOf } from '../vouchers.js';
 import { isLoginRequired } from '../guard.js';
 import { salaryEmployee, recordSalePurchase, reverseSalePurchase } from '../payroll.js';
 import {
@@ -197,8 +198,41 @@ function badRequest(message, code) {
  * việc giao hàng của đơn đặt hàng, nên tách khỏi tay xử lý HTTP.
  * Ném lỗi nếu thiếu hàng trong kho hoặc vượt hạn mức công nợ.
  */
+/**
+ * Soát các dòng hàng máy khách gửi lên: đơn vị phải có thật và hệ số quy đổi lấy
+ * từ danh mục. Tin hệ số gửi lên thì bán 1 hộp mà kho chỉ trừ 1 cái, còn tên đơn
+ * vị lạ thì không tra được giá niêm yết nên lọt luôn phép soát giảm giá.
+ */
+export function normalizeLines(items) {
+  const amount = (v) => v === undefined || v === null || v === '' || (Number.isFinite(Number(v)) && Number(v) >= 0);
+  for (const it of items) {
+    const p = get('SELECT name FROM products WHERE id = ?', [Number(it.product_id) || 0]);
+    if (!p) throw badRequest('Có dòng hàng không còn trong danh mục.', 'MISSING_PRODUCT');
+    if (!Number.isFinite(Number(it.qty)) || ![it.price, it.discount, it.discount_percent].every(amount)
+      || Number(it.discount_percent) > 100) {
+      throw badRequest(`"${p.name}": số lượng, đơn giá hoặc giảm giá không hợp lệ.`, 'BAD_LINE');
+    }
+    const u = get('SELECT id, unit_name, factor FROM product_units WHERE product_id = ? AND id = ?',
+      [it.product_id, Number(it.unit_id) || 0])
+      || get('SELECT id, unit_name, factor FROM product_units WHERE product_id = ? AND unit_name = ?',
+        [it.product_id, String(it.unit_name ?? '')]);
+    if (!u) {
+      throw badRequest(`"${p.name}" không có đơn vị "${it.unit_name || ''}". Bỏ dòng đó ra rồi thêm lại.`, 'BAD_UNIT');
+    }
+    it.unit_id = u.id;
+    it.unit_name = u.unit_name;
+    it.factor = u.factor;
+  }
+}
+
 export function createSale(b) {
   const items = Array.isArray(b.items) ? b.items.filter((i) => Number(i.qty) > 0) : [];
+  if (b._actor !== undefined) {
+    normalizeLines(items);
+    for (const k of ['discount', 'discount_percent', 'ship_fee']) {
+      if (b[k] && !(Number(b[k]) >= 0)) throw badRequest('Giảm giá và phí giao không được là số âm.', 'BAD_AMOUNT');
+    }
+  }
   /* Khách hỏi món tiệm không có sẵn thì cả hoá đơn có thể CHỈ gồm hàng mua
      hộ vãng lai (tài liệu 24, phần 5.1) — không được chặn. */
   const hasConsign = (Array.isArray(b.consign_items) ? b.consign_items : [])
@@ -218,18 +252,10 @@ export function createSale(b) {
 
   // Kiểm tra tồn kho
   if (!allowNegative) {
-    for (const it of items) {
-      const p = get('SELECT track_stock, name FROM products WHERE id = ?', [it.product_id]);
-      if (!p || !p.track_stock) continue;
-      const qtyBase = Number(it.qty) * (Number(it.factor) || 1);
-      const st = get('SELECT qty FROM stock WHERE product_id = ? AND warehouse_id = ?',
-        [it.product_id, warehouseId]);
-      if ((st?.qty ?? 0) < qtyBase) {
-        throw badRequest(
-          `"${p.name}" chỉ còn ${st?.qty ?? 0} trong kho, không đủ bán ${qtyBase}.`
-          , 'INSUFFICIENT_STOCK');
-      }
-    }
+    const s = stockShortage(items.map((it) => ({
+      productId: it.product_id, qty: Number(it.qty) * (Number(it.factor) || 1),
+    })), warehouseId);
+    if (s) throw badRequest(`"${s.name}" chỉ còn ${s.have} trong kho, không đủ bán ${s.need}.`, 'INSUFFICIENT_STOCK');
   }
 
   /* ------------------------------------------------------------------ *
@@ -491,8 +517,14 @@ export function createSale(b) {
         v === undefined || v === null || v === '' || Number.isNaN(Number(v))
           ? fallback
           : Math.round(Number(v));
-      const cashAmount = num(b.cash_amount, b.payment_method === 'cash' ? paidMoney : 0);
-      const transferAmount = num(b.transfer_amount, b.payment_method === 'transfer' ? paidMoney : 0);
+      let cashAmount = num(b.cash_amount, b.payment_method === 'cash' ? paidMoney : 0);
+      let transferAmount = num(b.transfer_amount, b.payment_method === 'transfer' ? paidMoney : 0);
+      /* Tiền vào quỹ phải đúng bằng tiền ghi đã trả, không theo số máy khách khai.
+         Đơn đổi hàng và giao đơn đặt trước tự lo phần tiền của mình (cọc, bù trừ). */
+      if (fromRoute && !b._exchange) {
+        transferAmount = Math.min(Math.max(0, transferAmount), paidMoney);
+        cashAmount = paidMoney - transferAmount;
+      }
 
       /* Thu hộ COD: phần còn lại của đơn giao. Treo ở đối tác vận chuyển tới
          lúc đối soát, không cộng vào nợ của khách. */
@@ -687,7 +719,7 @@ r.post('/sales', (req, res) => {
   try {
     /* _actor lấy từ phiên đăng nhập và gắn SAU khi trải thân yêu cầu — để
        máy khách không tự khai mình là chủ tiệm được */
-    const out = createSale({ ...req.body, _actor: req.user ?? null });
+    const out = createSale({ ...req.body, _actor: req.user ?? null, _exchange: false });
     if (out.approved_by) consumeApproval(req.body?.approval_token);
     res.json(out);
   } catch (e) {
@@ -739,6 +771,25 @@ r.post('/sales/:id/cancel', (req, res) => {
     });
   }
 
+  /* Đã có phiếu trả hàng thì tiền và kho của phần trả đã chạy rồi — huỷ cả hoá
+     đơn nữa là hoàn hai lần, nhập kho hai lần (soát 28/12/2026) */
+  const ret = get('SELECT GROUP_CONCAT(code, \', \') AS codes FROM sale_returns WHERE sale_id = ?', [s.id]).codes;
+  if (ret) {
+    return res.status(400).json({
+      error: `Hoá đơn đã có phiếu trả hàng (${ret}) nên không huỷ được — huỷ nữa là hoàn tiền hai lần. `
+        + 'Khách trả nốt thì lập thêm phiếu trả hàng cho phần còn lại.',
+      code: 'HAS_RETURN',
+    });
+  }
+  const exch = get('SELECT code FROM sale_returns WHERE exchange_sale_id = ?', [s.id]);
+  if (exch) {
+    return res.status(400).json({
+      error: `Hoá đơn này lập khi đổi hàng theo phiếu ${exch.code}, tiền đã bù trừ với món khách trả nên không huỷ được. `
+        + 'Khách trả lại thì lập phiếu trả hàng.',
+      code: 'EXCHANGE_SALE',
+    });
+  }
+
   tx(() => {
     const items = all('SELECT * FROM sale_items WHERE sale_id = ?', [s.id]);
     for (const it of items) {
@@ -776,18 +827,22 @@ r.post('/sales/:id/cancel', (req, res) => {
         userId: req.user?.id || null, note: `Hoàn điểm do huỷ hoá đơn ${s.code}`,
       });
     }
-    /* Phần khách gán bằng điểm không hoàn tiền mặt — đã trả lại bằng điểm ở trên */
-    const cashBack = s.paid - salaryPaid - (s.points_amount || 0);
-    if (cashBack > 0) {
-      const accountId = defaultCashAccount();
-      const cust = s.customer_id ? get('SELECT name FROM customers WHERE id = ?', [s.customer_id]) : null;
-      if (accountId) addCashTx({
-        accountId, direction: 'out', amount: cashBack, category: 'sale_return',
-        partnerType: 'customer', partnerId: s.customer_id, partnerName: cust?.name || 'Khách lẻ',
-        refType: 'sale', refId: s.id, refCode: s.code,
-        note: `Hoàn tiền do huỷ hoá đơn ${s.code}`,
-      });
-    }
+    /* Tiền: đảo đúng những gì hoá đơn này đã đưa vào từng quỹ. Phần trả bằng
+       phiếu đổi hàng trả lại vào phiếu, phần cọc trả lại cho đơn đặt hàng. */
+    const cust = s.customer_id ? get('SELECT name FROM customers WHERE id = ?', [s.customer_id]) : null;
+    const partner = { partnerType: 'customer', partnerId: s.customer_id, partnerName: cust?.name || 'Khách lẻ' };
+    reverseCashOf({
+      refType: 'sale', refId: s.id, refCode: s.code, category: 'sale_return',
+      userId: req.user?.id || null, note: `Hoàn tiền do huỷ hoá đơn ${s.code}`, ...partner,
+    });
+    restoreVouchersOf(s.id);
+    const deposit = undoDelivery(s.id);
+    const accountId = defaultCashAccount();
+    if (deposit > 0 && accountId) addCashTx({
+      accountId, direction: 'out', amount: deposit, category: 'deposit_out',
+      refType: 'sale', refId: s.id, refCode: s.code, userId: req.user?.id || null,
+      note: `Hoàn cọc do huỷ hoá đơn ${s.code} (đơn đặt hàng đã huỷ)`, ...partner,
+    });
     run("UPDATE sales SET status = 'cancelled', paid = 0 WHERE id = ?", [s.id]);
   });
   res.json({ ok: true });
@@ -1025,6 +1080,25 @@ export function createSaleReturn(b) {
     }
   }
 
+  /* Trả KHÔNG hoá đơn: không có gì kiểm chứng giá mua. Thu ngân chỉ được trả tối
+     đa bằng giá niêm yết; cao hơn (hoặc món chưa có giá) thì quản lý duyệt PIN —
+     không thì lập phiếu khống giá 9 triệu là rút được tiền két. */
+  let approved = null;
+  if (!sale) {
+    normalizeLines(items);
+    for (const it of items) {
+      delete it.unit_cost;                 // giá vốn lấy của tiệm, không nhận từ máy khách
+      const list = listPriceOf(it.product_id, it.unit_name, null);
+      if (!b._actor || isApproverRole(b._actor.role) || Math.round(Number(it.price) || 0) <= (list ?? 0)) continue;
+      approved = peekApproval(b.approval_token);
+      if (!approved) {
+        throw Object.assign(badRequest(
+          `Trả hàng không có hoá đơn mà giá trả cao hơn giá niêm yết (${(list ?? 0).toLocaleString('vi-VN')} đ). `
+          + 'Cần quản lý nhập mã PIN để duyệt.', 'RETURN_PRICE'), { needs_approval: true });
+      }
+    }
+  }
+
   /* Nhóm hàng không nhận đổi trả. Soát SAU khi đã khớp dòng hoá đơn gốc: trả
      theo hoá đơn thì máy khách chỉ gửi số dòng (sale_item_id), còn mã mặt
      hàng phải lấy từ hoá đơn ra — soát trước là soát trên mã rỗng. */
@@ -1068,9 +1142,9 @@ export function createSaleReturn(b) {
     /* Phí đổi trả: cố định hoặc theo % giá trị hàng trả */
     const feeType = b.fee_type === 'percent' ? 'percent' : 'amount';
     const feePercent = feeType === 'percent' ? Math.max(0, Number(b.fee_percent) || 0) : 0;
-    const fee = feeType === 'percent'
+    const fee = Math.min(subtotal, feeType === 'percent'
       ? Math.round(subtotal * feePercent / 100)
-      : Math.max(0, Math.round(Number(b.fee) || 0));
+      : Math.max(0, Math.round(Number(b.fee) || 0)));
     const total = subtotal - fee;
 
     /* Tiền mặt / chuyển khoản mới chi ra quỹ. Cấn trừ nợ và phiếu đổi hàng
@@ -1086,7 +1160,8 @@ export function createSaleReturn(b) {
                                refund_method, fee_type, fee_percent)
       VALUES(?, COALESCE(?, datetime('now','localtime')), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [code, b.ts || null, sale?.id || null, customerId, baseWarehouse,
-      b.user_id || null, subtotal, fee, total, moneyBack, b.reason || null, b.note || null,
+      b.user_id || null, subtotal, fee, total, moneyBack, b.reason || null,
+      [b.note, approved && `Giá trả do ${approved.approver.full_name} duyệt`].filter(Boolean).join(' · ') || null,
       method, feeType, feePercent]);
     const returnId = Number(info.lastInsertRowid);
 
@@ -1198,16 +1273,20 @@ export function createSaleReturn(b) {
     }
     return {
       id: returnId, code, total, subtotal, fee, refunded: moneyBack,
-      refund_method: method, voucher, defect_warehouse_id: defectWh,
+      refund_method: method, voucher, defect_warehouse_id: defectWh, approved: !!approved,
     };
   });
 }
 
 r.post('/sale-returns', (req, res) => {
   try {
-    res.json(createSaleReturn(req.body));
+    const out = createSaleReturn({ ...req.body, _actor: req.user ?? null });
+    if (out.approved) consumeApproval(req.body?.approval_token);
+    res.json(out);
   } catch (e) {
-    res.status(e.status || 400).json({ error: e.message, code: e.code });
+    res.status(e.status || 400).json({
+      error: e.message, code: e.code, needs_approval: e.needs_approval === true,
+    });
   }
 });
 
@@ -1255,6 +1334,8 @@ r.post('/sale-exchanges', (req, res) => {
         refunded: 0,          // chưa hoàn vội, còn chờ bù trừ bên dưới
         reason: b.reason || 'Đổi hàng',
         note: b.note || null,
+        approval_token: b.approval_token,
+        _actor: b._actor,
       });
       const credit = Math.max(0, ret.total);   // A trừ phí: tiền khách được trừ
       const customerId = get('SELECT customer_id FROM sale_returns WHERE id = ?', [ret.id]).customer_id;
@@ -1341,6 +1422,7 @@ r.post('/sale-exchanges', (req, res) => {
         note: `Đổi hàng theo phiếu ${ret.code}${b.note ? ' — ' + b.note : ''}`,
         approval_token: b.approval_token,
         _actor: b._actor,
+        _exchange: true,
       });
 
       const used = Math.min(credit, sale.total);          // phần bù trừ

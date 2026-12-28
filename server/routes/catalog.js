@@ -231,11 +231,16 @@ r.post('/price-lists', (req, res) => {
 });
 
 r.put('/price-lists/:id', (req, res) => {
-  const { name, is_default = 0, sort_order = 0 } = req.body;
+  const cur = get('SELECT * FROM price_lists WHERE id = ?', [req.params.id]);
+  if (!cur) return res.status(404).json({ error: 'Không tìm thấy bảng giá' });
+  const { name, sort_order } = { ...cur, ...req.body };
+  if (!String(name || '').trim()) return res.status(400).json({ error: 'Thiếu tên bảng giá' });
+  /* Bỏ mặc định thì phải chọn bảng khác làm mặc định — không để tiệm không có bảng nào */
+  const is_default = cur.is_default || req.body.is_default;
   tx(() => {
     if (is_default) run('UPDATE price_lists SET is_default = 0');
     run('UPDATE price_lists SET name = ?, is_default = ?, sort_order = ? WHERE id = ?',
-      [name, is_default ? 1 : 0, sort_order, req.params.id]);
+      [name, is_default ? 1 : 0, Number(sort_order) || 0, req.params.id]);
   });
   res.json(get('SELECT * FROM price_lists WHERE id = ?', [req.params.id]));
 });
@@ -265,11 +270,15 @@ r.post('/warehouses', (req, res) => {
 });
 
 r.put('/warehouses/:id', (req, res) => {
-  const { name, address = null, is_default = 0 } = req.body;
+  const cur = get('SELECT * FROM warehouses WHERE id = ?', [req.params.id]);
+  if (!cur) return res.status(404).json({ error: 'Không tìm thấy kho' });
+  const { name, address } = { ...cur, ...req.body };
+  if (!String(name || '').trim()) return res.status(400).json({ error: 'Thiếu tên kho' });
+  const is_default = cur.is_default || req.body.is_default;
   tx(() => {
     if (is_default) run('UPDATE warehouses SET is_default = 0');
     run('UPDATE warehouses SET name = ?, address = ?, is_default = ? WHERE id = ?',
-      [name, address, is_default ? 1 : 0, req.params.id]);
+      [name, address || null, is_default ? 1 : 0, req.params.id]);
   });
   res.json(get('SELECT * FROM warehouses WHERE id = ?', [req.params.id]));
 });

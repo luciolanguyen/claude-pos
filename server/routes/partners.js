@@ -895,10 +895,11 @@ function diffOf(cur, values, labels) {
 
 function checkCustomer(r, { mode, err, warn, seen, line, canCredit }) {
   const code = clean(r.code);
-  const cur = code ? get('SELECT * FROM customers WHERE code = ?', [code]) : null;
+  const cur = code ? get('SELECT * FROM customers WHERE code = ? COLLATE NOCASE', [code]) : null;
   if (code) {
-    if (seen.code.has(code)) { err(`Mã "${code}" bị lặp, đã có ở dòng ${seen.code.get(code)}.`); return null; }
-    seen.code.set(code, line);
+    const k = code.toLowerCase();
+    if (seen.code.has(k)) { err(`Mã "${code}" bị lặp, đã có ở dòng ${seen.code.get(k)}.`); return null; }
+    seen.code.set(k, line);
   }
   if (cur && mode === 'create') {
     err(`Mã "${code}" đã có trong máy (${cur.name}). Muốn sửa hồ sơ cũ thì chọn chế độ "Cập nhật theo mã".`);
@@ -977,10 +978,11 @@ r.post('/customers/import', (req, res) => runImport(req, res, { checkRow: checkC
 
 function checkSupplier(r, { mode, err, warn, seen, line }) {
   const code = clean(r.code);
-  const cur = code ? get('SELECT * FROM suppliers WHERE code = ?', [code]) : null;
+  const cur = code ? get('SELECT * FROM suppliers WHERE code = ? COLLATE NOCASE', [code]) : null;
   if (code) {
-    if (seen.code.has(code)) { err(`Mã "${code}" bị lặp, đã có ở dòng ${seen.code.get(code)}.`); return null; }
-    seen.code.set(code, line);
+    const k = code.toLowerCase();
+    if (seen.code.has(k)) { err(`Mã "${code}" bị lặp, đã có ở dòng ${seen.code.get(k)}.`); return null; }
+    seen.code.set(k, line);
   }
   if (cur && mode === 'create') {
     err(`Mã "${code}" đã có trong máy (${cur.name}). Muốn sửa hồ sơ cũ thì chọn chế độ "Cập nhật theo mã".`);

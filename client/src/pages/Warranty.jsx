@@ -1667,7 +1667,7 @@ function DeliverModal({ ticket, onClose, onDone }) {
           {(num(paid) > 0 || num(refund) > 0) && (
             <Field label={num(paid) > 0 ? 'Nộp vào quỹ' : 'Chi từ quỹ'} htmlFor="wd-acc">
               <Select id="wd-acc" value={accountId} onChange={(e) => setAccountId(Number(e.target.value))}>
-                {meta.accounts.map((a) => <option key={a.id} value={a.id}>{a.name} — số dư {money(a.balance)}</option>)}
+                {meta.accounts.map((a) => <option key={a.id} value={a.id}>{a.name}{a.balance === undefined ? '' : ` — số dư ${money(a.balance)}`}</option>)}
               </Select>
             </Field>
           )}

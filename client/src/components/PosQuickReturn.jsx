@@ -25,6 +25,7 @@ import {
   ErrorBox, TotalRow,
 } from './ui';
 import CartPickerModal from './CartPickerModal';
+import { PinApprovalModal } from './PosApproval';
 import {
   ConditionToggle, FeeField, RefundMethodPicker, REFUND_METHODS, VoucherPrint, feeOf,
 } from './ReturnParts';
@@ -53,6 +54,7 @@ export default function QuickReturnModal({
 }) {
   const { user, toast, meta } = useApp();
   const [lines, setLines] = useState([]);
+  const [pinAsk, setPinAsk] = useState(null);
   const [pickOpen, setPickOpen] = useState(false);
   const [feeType, setFeeType] = useState('amount');
   const [feeValue, setFeeValue] = useState(0);
@@ -126,7 +128,7 @@ export default function QuickReturnModal({
   const blocked = lines.filter((l) => l.blocked);
   const methodLabel = REFUND_METHODS.find((m) => m.key === method)?.label || '';
 
-  const submit = async () => {
+  const submit = async (approvalToken) => {
     if (!lines.length) { setErr('Chọn ít nhất một mặt hàng khách mang trả.'); return; }
     if (blocked.length) {
       setErr(`"${blocked[0].name}" thuộc nhóm "${blocked[0].blocked}" — nhóm này không nhận đổi trả. Bỏ dòng đó ra trước.`);
@@ -141,6 +143,7 @@ export default function QuickReturnModal({
     try {
       const res = await api.post('/sale-returns', {
         sale_id: null,
+        approval_token: approvalToken || undefined,
         customer_id: custId || null,
         warehouse_id: warehouseId,
         user_id: user?.id,
@@ -168,7 +171,8 @@ export default function QuickReturnModal({
         onClose();
       }
     } catch (e) {
-      setErr(e.message);
+      if (e.needsApproval) setPinAsk(e.message);
+      else setErr(e.message);
     } finally {
       setBusy(false);
     }
@@ -192,7 +196,7 @@ export default function QuickReturnModal({
         footer={
           <>
             <Button onClick={onClose} disabled={busy}>Huỷ</Button>
-            <Button variant="primary" icon={Undo2} loading={busy} onClick={submit} disabled={busy || !lines.length}>
+            <Button variant="primary" icon={Undo2} loading={busy} onClick={() => submit()} disabled={busy || !lines.length}>
               Nhận trả · {methodLabel.toLowerCase()} {money(paysMoney ? refunded : total)}
             </Button>
           </>
@@ -319,6 +323,14 @@ export default function QuickReturnModal({
           </div>
         </div>
       </Modal>
+
+      <PinApprovalModal
+        open={!!pinAsk}
+        reason="trả hàng không hoá đơn cao hơn giá niêm yết"
+        detail={pinAsk}
+        onClose={() => setPinAsk(null)}
+        onApproved={(res) => { setPinAsk(null); submit(res.token); }}
+      />
 
       {/* Cùng hộp chọn hàng với phiếu nhập (yêu cầu 28/09, mục I.1). Hộp cũ còn
           hiện cả GIÁ VỐN cho thu ngân xem — bỏ luôn được chỗ hở đó. */}

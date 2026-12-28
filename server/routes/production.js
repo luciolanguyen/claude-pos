@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { all, get, run, tx, nextCode, moveStock, costOf , pageParams } from '../db.js';
+import { all, get, run, tx, nextCode, moveStock, costOf, pageParams, stockShortage } from '../db.js';
 
 const r = Router();
 
@@ -142,18 +142,15 @@ r.post('/productions/assemble', (req, res) => {
   }
 
   // Kiểm tra đủ linh kiện trước khi trừ kho
-  for (const l of lines) {
-    const c = get('SELECT name, track_stock FROM products WHERE id = ?', [l.component_id]);
-    if (!c) return res.status(400).json({ error: 'Linh kiện không tồn tại.' });
-    if (!c.track_stock) continue;
-    const st = get('SELECT qty FROM stock WHERE product_id = ? AND warehouse_id = ?',
-      [l.component_id, warehouseId])?.qty ?? 0;
-    if (st < l.qty) {
-      return res.status(400).json({
-        error: `Không đủ "${c.name}": cần ${l.qty}, kho chỉ còn ${st}.`,
-        code: 'INSUFFICIENT_COMPONENT',
-      });
-    }
+  if (lines.some((l) => !get('SELECT id FROM products WHERE id = ?', [l.component_id]))) {
+    return res.status(400).json({ error: 'Linh kiện không tồn tại.' });
+  }
+  const short = stockShortage(lines.map((l) => ({ productId: l.component_id, qty: l.qty })), warehouseId);
+  if (short) {
+    return res.status(400).json({
+      error: `Không đủ "${short.name}": cần ${short.need}, kho chỉ còn ${short.have}.`,
+      code: 'INSUFFICIENT_COMPONENT',
+    });
   }
 
   try {
@@ -343,7 +340,10 @@ r.post('/carriers', (req, res) => {
 });
 
 r.put('/carriers/:id', (req, res) => {
-  const b = req.body;
+  const cur = get('SELECT * FROM carriers WHERE id = ?', [req.params.id]);
+  if (!cur) return res.status(404).json({ error: 'Không tìm thấy nhà xe' });
+  const b = { ...cur, ...req.body };
+  if (!String(b.name || '').trim()) return res.status(400).json({ error: 'Thiếu tên nhà xe' });
   run(`UPDATE carriers SET name = ?, phone = ?, contact_name = ?, note = ?,
          sort_order = ?, active = ? WHERE id = ?`,
     [b.name, b.phone || null, b.contact_name || null, b.note || null,

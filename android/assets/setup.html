@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kết nối máy chủ</title>
+<style>
+  :root { --accent: #047857; --ink: #0f172a; --muted: #475569; --line: #cbd5e1; --bad: #b91c1c; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         color: var(--ink); background: #f1f5f9; font-size: 16px; line-height: 1.5; }
+  main { max-width: 440px; margin: 0 auto; padding: 24px 16px 40px; }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  p { color: var(--muted); margin: 0 0 16px; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+  label { display: block; font-weight: 600; margin: 0 0 6px; }
+  input { width: 100%; height: 48px; border: 1px solid var(--line); border-radius: 8px;
+          padding: 0 12px; font-size: 18px; margin-bottom: 14px; }
+  input:focus { outline: 3px solid #a7f3d0; border-color: var(--accent); }
+  .row { display: flex; gap: 10px; }
+  .row > div:first-child { flex: 1; }
+  .row > div:last-child { width: 110px; }
+  button { width: 100%; height: 50px; border: 0; border-radius: 10px; background: var(--accent);
+           color: #fff; font-size: 17px; font-weight: 700; cursor: pointer; }
+  button:disabled { opacity: .6; }
+  button.ghost { background: #fff; color: var(--accent); border: 1px solid var(--accent); margin-top: 10px; }
+  .msg { border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; font-size: 15px; display: none; }
+  .msg.bad { display: block; background: #fef2f2; color: var(--bad); border: 1px solid #fecaca; }
+  .msg.ok { display: block; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+  code { font-family: ui-monospace, monospace; font-size: 13px; word-break: break-all; }
+  .hint { font-size: 14px; color: var(--muted); }
+  .ver { text-align: center; font-size: 13px; color: var(--muted); margin-top: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Thạnh Hoà POS</h1>
+  <p>Điện thoại này là một máy bán hàng. Nối với máy chủ trong tiệm qua Wi-Fi của tiệm.</p>
+
+  <div id="msg" class="msg" role="alert"></div>
+
+  <form class="card" id="f">
+    <div class="row">
+      <div>
+        <label for="host">Địa chỉ máy chủ</label>
+        <input id="host" inputmode="decimal" autocomplete="off" placeholder="192.168.1.10" required>
+      </div>
+      <div>
+        <label for="port">Cổng</label>
+        <input id="port" inputmode="numeric" value="5175" required>
+      </div>
+    </div>
+    <p class="hint">Xem ở máy tính: <b>Thiết lập → Màn hình bán hàng → Bán hàng trên điện thoại</b>.
+      Cổng thường là 5175.</p>
+    <button id="go" type="submit">Kết nối</button>
+  </form>
+
+  <div class="card" id="done" style="display:none">
+    <label>Đã nhận chứng chỉ của tiệm</label>
+    <p class="hint" id="caName"></p>
+    <p class="hint">Vân tay (so với màn hình Thiết lập trên máy tính nếu muốn chắc):<br>
+      <code id="fp"></code></p>
+    <button id="start" type="button">Vào bán hàng</button>
+  </div>
+
+  <div class="ver" id="ver"></div>
+</main>
+<script>
+  var $ = function (id) { return document.getElementById(id); };
+  function show(kind, text) { var m = $('msg'); m.className = 'msg ' + kind; m.textContent = text; }
+  function shortFp(fp) { return String(fp || '').replace(/:/g, '').replace(/(.{8})/g, '$1 ').trim(); }
+
+  var saved = {};
+  try { saved = JSON.parse(ThPOS.saved()); } catch (e) {}
+  if (saved.host) $('host').value = saved.host;
+  if (saved.http_port) $('port').value = saved.http_port;
+  if (saved.message) show('bad', saved.message);
+  if (saved.version) $('ver').textContent = 'Phiên bản app ' + saved.version;
+  if (saved.host && saved.fingerprint) {
+    $('done').style.display = 'block';
+    $('caName').textContent = (saved.ca_name || '') + ' — máy chủ ' + saved.host;
+    $('fp').textContent = shortFp(saved.fingerprint);
+  }
+
+  $('f').addEventListener('submit', function (e) {
+    e.preventDefault();
+    $('go').disabled = true;
+    $('go').textContent = 'Đang kết nối…';
+    ThPOS.connect($('host').value, $('port').value);
+  });
+  $('start').addEventListener('click', function () { ThPOS.start(); });
+
+  window.onConnect = function (r) {
+    $('go').disabled = false;
+    $('go').textContent = 'Kết nối';
+    if (!r.ok) { show('bad', r.error || 'Không kết nối được.'); return; }
+    show('ok', 'Đã nối với máy chủ. Từ giờ app chỉ tin chứng chỉ của đúng tiệm này.');
+    $('done').style.display = 'block';
+    $('caName').textContent = (r.ca_name || '') + ' — máy chủ ' + $('host').value;
+    $('fp').textContent = shortFp(r.fingerprint);
+    $('start').focus();
+  };
+</script>
+</body>
+</html>

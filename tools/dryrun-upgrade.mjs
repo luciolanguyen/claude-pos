@@ -82,7 +82,7 @@ execSync(`git archive ${OLD_COMMIT} server package.json client/src/lib | tar -x 
 const start = (cwd, db, port) => {
   const p = spawn(process.execPath, ['server/index.js'], {
     cwd,
-    env: { ...process.env, POS_DB: db, PORT: String(port), HTTPS_PORT: '0', POS_TLS_DIR: path.join(WORK, `tls${port}`) },
+    env: { ...process.env, POS_DB: db, POS_BACKUP: 'off', PORT: String(port), HTTPS_PORT: '0', POS_TLS_DIR: path.join(WORK, `tls${port}`) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   p.log = '';
@@ -139,7 +139,9 @@ const tablesOf = (d) => d.prepare(
 const oldTables = tablesOf(da);
 const diffs = [];
 for (const t of oldTables) {
-  const cols = da.prepare(`PRAGMA table_info(${t})`).all().map((c) => `"${c.name}"`).join(',');
+  /* Mật khẩu và PIN cố tình băm lại lúc nâng cấp (server/passwords.js) */
+  const cols = da.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name)
+    .filter((c) => !(t === 'users' && ['password', 'pin'].includes(c))).map((c) => `"${c}"`).join(',');
   const q = `SELECT ${cols} FROM "${t}" ORDER BY rowid`;
   if (JSON.stringify(da.prepare(q).all()) !== JSON.stringify(db.prepare(q).all())) diffs.push(t);
 }

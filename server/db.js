@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hashSecret, isHashed } from './passwords.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -145,6 +146,19 @@ addColumns('sales', {
    được: giảm giá quá hạn mức, bán nợ vượt hạn mức. Không bao giờ trả ra
    ngoài qua API. */
 addColumns('users', { pin: 'TEXT' });
+
+/** Mật khẩu / PIN còn chữ thường (dữ liệu cũ, file sao lưu cũ) thì băm lại. Chạy bao nhiêu lần cũng được. */
+export function hashPlainSecrets() {
+  for (const u of db.prepare('SELECT id, password, pin FROM users').all()) {
+    if (!isHashed(u.password)) {
+      db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashSecret(u.password), u.id);
+    }
+    if (u.pin && !isHashed(u.pin)) {
+      db.prepare('UPDATE users SET pin = ? WHERE id = ?').run(hashSecret(u.pin), u.id);
+    }
+  }
+}
+hashPlainSecrets();
 /* Số đời mã đăng nhập (server/auth-token.js): tăng lên là mọi mã đã cấp cho
    người đó hết hiệu lực — đổi mật khẩu, đổi vai trò, khoá tài khoản */
 addColumns('users', { token_ver: 'INTEGER NOT NULL DEFAULT 0' });
@@ -545,6 +559,11 @@ addColumns('requisition_items', {
   split_draft_id: 'INTEGER',
 });
 addColumns('requisitions', { merged_into: 'INTEGER' });
+/* Tồn máy lúc gõ số đếm: cân bằng theo CHÊNH LỆCH lúc đếm, để hàng bán ra giữa
+   lúc đếm và lúc bấm cân bằng không bị cộng ngược trở lại (28/12/2026) */
+addColumns('requisition_items', { counted_system_qty: 'REAL' });
+/* Số thẻ kho cuối cùng lúc lưu phiếu kiểm kê — biết món nào bị chỉnh tay sau khi đếm */
+addColumns('stock_takes', { move_mark: 'INTEGER' });
 /* Số dự mua của TỪNG MỐI cho một dòng phiếu báo hết hàng (yêu cầu 28/09, mục II.3b).
    Trước đây số dự mua chỉ có một ô cho cả dòng, mà một món lại chọn được nhiều mối —
    tách phiếu mua tạm thì số lượng bị NHÂN ĐÔI sang cả hai mối. Giờ mua 100 cái thì
@@ -1052,7 +1071,9 @@ export function moveStock({
     [productId, warehouseId]
   );
   run(
-    'UPDATE stock SET qty = qty + ? WHERE product_id = ? AND warehouse_id = ?',
+    /* Làm tròn 6 số lẻ: bán dây điện 0,1 mét nhiều lần thì số thực cộng dồn
+       lệch dần, tồn hết sạch mà máy còn 0,0000000000000001 */
+    'UPDATE stock SET qty = round(qty + ?, 6) WHERE product_id = ? AND warehouse_id = ?',
     [qtyChange, productId, warehouseId]
   );
   const bal = get(
@@ -1236,6 +1257,45 @@ export function accountBalance(accountId) {
     [accountId]
   );
   return acc.opening_balance + t.tin - t.tout;
+}
+
+/**
+ * Đảo lại tiền của một chứng từ bị huỷ, theo ĐÚNG những gì đã chạy qua quỹ.
+ *
+ * Không tính từ cột "đã trả" của chứng từ: số đó gồm cả phiếu đổi hàng, điểm,
+ * trừ lương, tiền cọc — toàn khoản không vào két lúc này. Thu vào quỹ nào thì
+ * hoàn ra quỹ đó. Trả về tổng tiền ròng đã đảo (dương = chi ra).
+ */
+export function reverseCashOf({ refType, refId, refCode, category, userId = null, note, ...partner }) {
+  let total = 0;
+  for (const x of all(`
+    SELECT account_id, SUM(CASE WHEN direction = 'in' THEN amount ELSE -amount END) AS net
+    FROM cash_live WHERE ref_type = ? AND ref_id = ? GROUP BY account_id`, [refType, refId])) {
+    if (!x.net) continue;
+    addCashTx({
+      accountId: x.account_id, direction: x.net > 0 ? 'out' : 'in', amount: Math.abs(x.net),
+      category, refType, refId, refCode, userId, note, ...partner,
+    });
+    total += x.net;
+  }
+  return total;
+}
+
+/**
+ * Soát đủ hàng cho cả phiếu. Cộng gộp các dòng CÙNG mặt hàng trước khi so với
+ * tồn: bán 1 hộp + 3 cái lẻ là hai dòng, soát từng dòng thì dòng nào cũng "đủ".
+ * lines: [{ productId, qty }] theo đơn vị cơ bản. Trả về món thiếu đầu tiên, hoặc null.
+ */
+export function stockShortage(lines, warehouseId) {
+  const need = new Map();
+  for (const l of lines) need.set(Number(l.productId), (need.get(Number(l.productId)) || 0) + Number(l.qty));
+  for (const [id, qty] of need) {
+    const p = get('SELECT name, track_stock FROM products WHERE id = ?', [id]);
+    if (!p?.track_stock) continue;
+    const have = get('SELECT qty FROM stock WHERE product_id = ? AND warehouse_id = ?', [id, warehouseId])?.qty ?? 0;
+    if (have < qty - 1e-6) return { id, name: p.name, have, need: Math.round(qty * 1e6) / 1e6 };
+  }
+  return null;
 }
 
 /** Quỹ tiền mặt mặc định (dùng khi POS thanh toán tiền mặt). */

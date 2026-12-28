@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Biểu tượng app: nền xanh của phần mềm, giỏ hàng trắng -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#047857"
+        android:pathData="M24,0h60a24,24 0 0 1 24,24v60a24,24 0 0 1 -24,24h-60a24,24 0 0 1 -24,-24v-60a24,24 0 0 1 24,-24z" />
+    <path android:fillColor="#00000000" android:strokeColor="#FFFFFF" android:strokeWidth="6"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M24,30h10l8,36h34l7,-26h-45" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M46,80m-6,0a6,6 0 1 1 12,0a6,6 0 1 1 -12,0" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M72,80m-6,0a6,6 0 1 1 12,0a6,6 0 1 1 -12,0" />
+</vector>
