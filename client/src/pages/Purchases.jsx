@@ -7,6 +7,7 @@ import {
 import { api } from '../lib/api';
 import { useApp, useFetch, usePaged, useDebounced, useSearchMode } from '../lib/store';
 import { money, n, short, qty as fq, datetime, date, isoDate, range, RANGES, match } from '../lib/format';
+import { purchaseVat, vatLabel, VAT_10_FROM } from '../lib/vat';
 import {
   Button, IconButton, SearchInput, Select, Modal, Spinner, Empty, ErrorBox, Badge,
   Confirm, Field, MoneyInput, Textarea, Stat, Combo, QtyInput, Input, Pager, PermGate,
@@ -825,16 +826,22 @@ export function PurchaseForm({ open, onClose, onSaved, draft = null }) {
    */
   const netPrice = (l) => Math.round(l.price * (1 - (Number(l.discount_percent) || 0) / 100));
 
+  /* Tính theo ngày đang lập phiếu, không ghi cứng vào dòng: phiếu tạm lưu từ
+     2026 mở lại trong 2027 cũng tự ra 10% */
+  const today = isoDate();
+  const vatOf = (l) => purchaseVat(l.vat_rate, today);
+  const vatText = vatLabel(lines.length ? lines.map(vatOf) : [purchaseVat(8, today)]);
+
   /* Một công thức với máy chủ (lib/purchaseMath) — số xem trước ở đây đúng bằng số được lưu */
   const totals = useMemo(() => {
     const saved = lines.reduce((a, l) => a + Math.round(l.qty * (l.price - netPrice(l))), 0);
     const m = purchaseMath(
       { discount, other_cost: otherCost, vat_in_cost: applyVat && vatInCost, discount_mode: discountMode },
-      lines.map((l) => ({ qty: l.qty, factor: l.factor, price: netPrice(l), discount: l.discount || 0, vat_rate: applyVat ? l.vat_rate : 0 })),
+      lines.map((l) => ({ qty: l.qty, factor: l.factor, price: netPrice(l), discount: l.discount || 0, vat_rate: applyVat ? vatOf(l) : 0 })),
       customLines.map((c) => ({ qty: c.qty, price: c.price })));
     return { subtotal: m.subtotal, vat: m.vatAmount, saved, custom: m.customTotal, total: m.total, lines: m.lines, vatInCost: m.vatInCost };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lines, customLines, discount, otherCost, applyVat, vatInCost, discountMode]);
+  }, [lines, customLines, discount, otherCost, applyVat, vatInCost, discountMode, today]);
   const costPreview = (i) => totals.lines?.[i]?.unitCost;
 
   useEffect(() => { setPaid(totals.total); }, [totals.total]);
@@ -866,7 +873,7 @@ export function PurchaseForm({ open, onClose, onSaved, draft = null }) {
           list_price: l.price,
           discount_percent: Number(l.discount_percent) || 0,
           discount: l.discount || 0,
-          vat_rate: applyVat ? l.vat_rate : 0,
+          vat_rate: applyVat ? vatOf(l) : 0,
           unit_id: l.unit_id,
           /* Tích ô thì giá vốn mặt hàng lấy đúng giá nhập lần này
              (tài liệu 13, mục 1.2) */
@@ -1235,14 +1242,17 @@ export function PurchaseForm({ open, onClose, onSaved, draft = null }) {
                 </div>
 
                 <label className="flex items-center justify-between gap-2 text-[13px] cursor-pointer">
-                  <span className="text-muted-ink">Tính thuế GTGT</span>
+                  <span className="text-muted-ink">
+                    Tính thuế GTGT — <b className="text-ink">{vatText}</b>
+                    {today < VAT_10_FROM && <span className="block text-2xs">Từ 01/01/2027: VAT 10%</span>}
+                  </span>
                   <input type="checkbox" className="w-4 h-4 accent-emerald-700 cursor-pointer"
                     checked={applyVat} onChange={(e) => setApplyVat(e.target.checked)} />
                 </label>
 
                 {applyVat && totals.vat > 0 && (
                   <div className="flex items-center justify-between text-[13px]">
-                    <span className="text-muted-ink">Thuế GTGT</span>
+                    <span className="text-muted-ink">Thuế GTGT ({vatText})</span>
                     <span className="tabular font-mono">{money(totals.vat)}</span>
                   </div>
                 )}
